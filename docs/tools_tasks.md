@@ -369,6 +369,75 @@
 
 ---
 
+## FASE 5.5 — `tools/intent_parser.py`
+
+**Dependência:** Ollama rodando com o modelo configurado em `.env`.
+
+**Papel:** Recebe o texto livre do usuário (ex: "Guarda esse áudio na memória do Romano") e retorna um JSON estruturado com a intenção e parâmetros extraídos. É o ponto de entrada natural para o pipeline e para o app standalone — a LLM precisa estar **na entrada** do sistema para interpretar comandos em linguagem natural e convertê-los em chamadas às tools.
+
+### Especificação
+- Argumentos CLI:
+  - `--message "<texto>"` — mensagem do usuário em linguagem natural
+  - `--persona <nome>` — (opcional) persona de contexto atual da sessão
+- Saída JSON com 3 possíveis actions:
+  ```json
+  { "action": "teach",   "persona": "romano", "url": "https://soundcloud.com/...", "note": "texto opcional" }
+  { "action": "ask",     "persona": "romano", "question": "O que diz o Romano sobre caridade?" }
+  { "action": "list",    "persona": "romano" }
+  { "action": "unknown", "raw_message": "...", "suggestion": "Tente: 'Guarda <URL> na memória' ou 'Pergunta sobre...'" }
+  ```
+
+### Prompt interno para o LLM (referência de implementação)
+```
+Você é um classificador de intenções. O usuário vai dizer algo em linguagem natural.
+Sua tarefa é retornar SOMENTE um JSON com a intenção identificada.
+
+Possíveis ações:
+- "teach": usuário quer salvar conteúdo na memória. Extraia a URL e a persona mencionada.
+- "ask": usuário quer consultar a memória de uma persona. Extraia a pergunta e a persona.
+- "list": usuário quer ver o que foi memorizado.
+- "unknown": não foi possível identificar a intenção.
+
+Exemplos:
+Usuário: "Guarda esse áudio do SoundCloud na memória do Romano: https://..."
+Retorno: {"action":"teach","persona":"romano","url":"https://...","note":""}
+
+Usuário: "Estou fazendo um curso sobre o Sermão da Montanha, o que diz o Romano?"
+Retorno: {"action":"ask","persona":"romano","question":"O que diz o Romano sobre o Sermão da Montanha?"}
+
+Responda APENAS com o JSON. Sem explicações.
+```
+
+### Tarefas de Implementação
+- [ ] Criar `tools/intent_parser.py`
+- [ ] Montar prompt de sistema para o LLM reconhecer as 3 intenções
+- [ ] Garantir que a LLM retorne JSON estrito (usar `format: json` do Ollama)
+- [ ] Parsear e validar o JSON da resposta do LLM por action
+- [ ] Fallback heurístico: se o LLM não retornar JSON válido, detectar URL, palavras-chave "guarda", "pergunta", etc.
+- [ ] Implementar leitura do `.env` para modelo e URL do Ollama
+- [ ] Tratar erros: Ollama indisponível, JSON malformado, ação não reconhecida
+- [ ] Documentar uso da tool em `docs/Readme_Tools.md`
+
+### Tarefas de Teste
+- [ ] **Teste 1 — Intenção "teach" com URL:**
+  ```
+  python tools/intent_parser.py --message "Guarda esse áudio na memória do Romano: https://soundcloud.com/..."
+  ```
+  Verificar: JSON com `action: teach`, `url` e `persona` corretos.
+- [ ] **Teste 2 — Intenção "ask":**
+  ```
+  python tools/intent_parser.py --message "O que diz o Romano sobre caridade?"
+  ```
+  Verificar: JSON com `action: ask` e `question` preenchida.
+- [ ] **Teste 3 — Intenção "list":**
+  Verificar: JSON com `action: list`.
+- [ ] **Teste 4 — Mensagem ambígua:**
+  Verificar: retorna `action: unknown` com `suggestion` útil.
+- [ ] **Teste 5 — Ollama offline:**
+  Verificar: fallback heurístico ativado, JSON ainda retornado sem quebrar.
+
+---
+
 ## FASE 6 — `tools/formatter.py`
 
 **Dependência:** Nenhuma externa além do Python padrão + `python-frontmatter`.
@@ -536,6 +605,64 @@
 
 ---
 
+## FASE 8.5 — `tools/qa.py`
+
+**Dependência:** `tools/searcher.py` funcionando, Ollama rodando, persona criada com system prompt.
+
+**Papel:** Recebe uma pergunta e uma persona, busca o contexto relevante em ChromaDB via `searcher.py`, monta o prompt RAG com o system prompt da persona e retorna a resposta gerada pelo LLM local (Ollama). É o coração da invocação de personas.
+
+### Especificação
+- Argumentos CLI:
+  - `--persona <nome>` — persona a invocar
+  - `--question "<texto>"` — pergunta do usuário
+  - `--top-k <n>` — (opcional, padrão: 5) número de chunks a recuperar
+- Processo:
+  1. Lê `personas/<nome>.md` para extrair o system prompt
+  2. Chama `searcher.py --query <question> --collection <persona> --top-k <n>`
+  3. Monta o prompt: `system_prompt + contexto_chunks + pergunta`
+  4. Chama Ollama com o modelo configurado no `.env`
+  5. Retorna JSON com a resposta e as fontes usadas
+- Saída JSON:
+  ```json
+  {
+    "status": "done",
+    "persona": "romano",
+    "question": "O que diz o Romano sobre caridade?",
+    "answer": "...",
+    "sources": [
+      { "title": "Reunião 232", "source_url": "https://...", "chunk_index": 3 }
+    ]
+  }
+  ```
+
+### Tarefas de Implementação
+- [ ] Criar `tools/qa.py`
+- [ ] Implementar leitura do system prompt de `personas/<nome>.md`
+- [ ] Chamar `searcher.py` como subprocess (manter contrato JSON) ou importar como módulo
+- [ ] Montar prompt RAG: system prompt + chunks formatados + pergunta do usuário
+- [ ] Chamar Ollama via Python SDK (`ollama`)
+- [ ] Extrair e formatar `sources` a partir dos metadados dos chunks
+- [ ] Tratar caso onde `results` do searcher está vazio (responder que não há memória suficiente)
+- [ ] Implementar leitura do `.env`
+- [ ] Tratar erros: persona não existe, Ollama offline, collection vazia
+- [ ] Documentar uso da tool em `docs/Readme_Tools.md`
+
+### Tarefas de Teste
+- [ ] **Teste 1 — Pergunta com contexto disponível:**
+  ```
+  python tools/qa.py --persona romano --question "O que diz o Romano sobre caridade?"
+  ```
+  Verificar: resposta gerada no tom da persona, `sources` com títulos e URLs reais.
+- [ ] **Teste 2 — Pergunta sem contexto relevante:**
+  Verificar: resposta honesta informando que não há memória sobre o tema (sem inventar).
+- [ ] **Teste 3 — Qualidade da resposta:** avaliar subjetivamente se o tom e conteúdo condizem com a persona.
+- [ ] **Teste 4 — Ollama offline:**
+  Verificar: JSON de erro claro.
+- [ ] **Teste 5 — Persona não existe:**
+  Verificar: JSON de erro.
+
+---
+
 ## FASE 9 — Testes de Pipeline Completo
 
 **Objetivo desta fase:** validar pipeline end-to-end local, sem Ollama.
@@ -632,6 +759,136 @@
 
 ---
 
+## FASE 12 — App Standalone (`app.py`)
+
+**Objetivo:** Interface standalone para uso por pessoas não técnicas. A usuária escreve em linguagem natural, e o sistema executa o pipeline completo de forma transparente.
+
+**Stack:** Streamlit — roda no navegador local, sem instalação extra para o usuário final.
+
+### Como o Streamlit chama as tools
+
+O Streamlit é um processo Python como qualquer outro — ele pode chamar as tools de duas formas:
+
+**Opção A — Import direto (preferida para performance):**
+Importar as funções das tools diretamente no `app.py`. Como as tools já são módulos Python, o Streamlit chama as funções sem abrir subprocessos.
+```python
+import sys
+sys.path.insert(0, "tools")
+from downloader import process_batch
+from transcriber import transcribe_audio
+from ingestor import ingest_file
+```
+
+**Opção B — subprocess (fallback, mantém isolamento JSON):**
+Chamar cada tool como processo separado, lendo o JSON do stdout — igual ao terminal.
+```python
+import subprocess, json
+result = subprocess.run(
+    ["python", "tools/downloader.py", "--url", url, "--persona", persona],
+    capture_output=True, text=True
+)
+data = json.loads(result.stdout)
+```
+
+**Feedback visual em tempo real com `st.status`:**
+```python
+with st.status("Processando...") as status:
+    status.update(label="Baixando áudio...")
+    # chama downloader
+    status.update(label="Transcrevendo com Whisper...")
+    # chama transcriber
+    status.update(label="Salvando na memória...")
+    # chama ingestor
+    status.update(label="Pronto!", state="complete")
+```
+
+**Atenção — Whisper pode demorar vários minutos:** rodar em thread separada (`threading` + `st.spinner`) para não bloquear a interface. Ollama e Streamlit rodam em paralelo sem conflito (são processos separados).
+
+### Conceito de Interface — 3 abas
+
+**Aba "Ensinar"**
+- Campo de texto: "Escreva um comando (ex: Guarda esse áudio na memória do Romano: https://...)"
+- Botão "Executar"
+- Área de progresso com feedback por etapa: download → transcrição → ingestão
+- Feedback final: "Aprendi! X itens memorizados na persona Romano."
+
+**Aba "Perguntar"**
+- Seletor de persona (dropdown com personas existentes)
+- Campo de texto: "Faça uma pergunta..."
+- Botão "Perguntar"
+- Área de resposta com o texto gerado pela persona
+- Seção expansível "Fontes" com títulos e URLs das referências usadas
+
+**Aba "Memórias"**
+- Seletor de persona
+- Lista de batches ingeridos: título, data, fonte, status de cada etapa
+- Contagem de documentos na collection ChromaDB
+- Botão "Ver transcrição" para abrir o `.md` de um item
+
+### Tarefas de Implementação
+- [ ] Instalar dependência: `pip install streamlit` e adicionar ao `requirements.txt`
+- [ ] Criar `app.py` na raiz do projeto com estrutura de 3 abas via `st.tabs`
+- [ ] **Aba Ensinar:**
+  - [ ] Integrar `intent_parser.py` para interpretar o comando em linguagem natural
+  - [ ] Executar pipeline em sequência: `downloader → transcriber → metadata_analyzer → formatter → ingestor`
+  - [ ] Usar `st.status` com update por etapa para feedback visual em tempo real
+  - [ ] Rodar etapas longas (Whisper) em thread separada para não bloquear a UI (`threading.Thread` + `st.spinner`)
+  - [ ] Exibir erros com mensagem amigável (sem stack trace para o usuário final)
+- [ ] **Aba Perguntar:**
+  - [ ] Popular dropdown com resultado de `persona_manager.py --list`
+  - [ ] Integrar `qa.py` para gerar a resposta
+  - [ ] Exibir resposta e fontes de forma expansível
+- [ ] **Aba Memórias:**
+  - [ ] Listar batches por persona via `batch_manager`
+  - [ ] Exibir contagem de docs no ChromaDB por persona
+  - [ ] Botão para visualizar transcrição de um item
+- [ ] Criar `run.bat` na raiz para facilitar o start: `streamlit run app.py`
+- [ ] Tratar primeiro acesso sem personas: guiar o usuário a criar a primeira persona
+- [ ] Documentar uso em `docs/Readme_Tools.md`
+
+### Tarefas de Teste
+- [ ] **Teste 1 — Fluxo Ensinar:** inserir URL de SoundCloud, verificar pipeline end-to-end com feedback visual.
+- [ ] **Teste 2 — Fluxo Perguntar:** fazer pergunta e verificar resposta com fontes.
+- [ ] **Teste 3 — Aba Memórias:** verificar listagem correta de batches e contagem de docs.
+- [ ] **Teste 4 — Erro amigável:** inserir URL inválida e verificar que a mensagem é clara para não-técnicos.
+- [ ] **Teste 5 — Primeiro acesso sem personas:** verificar fluxo de onboarding.
+
+---
+
+## FASE 13 — Empacotamento e Distribuição
+
+**Objetivo:** Gerar um instalador Windows standalone para distribuição.
+
+### Estratégia de empacotamento
+- O app Python + dependências são empacotados com `PyInstaller`
+- Modelos Whisper e Ollama são instalados separadamente (são grandes demais para bundlar no `.exe`)
+- Um instalador `Inno Setup` guia o usuário pelo processo completo
+
+### Notas importantes
+- FFmpeg pode ser bundlado dentro do instalador (binário único, licença OK)
+- Ollama deve ser instalado separadamente (muito grande + precisa de drivers de GPU)
+- Modelos Whisper são baixados automaticamente na primeira execução do Whisper
+- Modelos Ollama precisam de `ollama pull` uma vez após instalação
+
+### Tarefas de Implementação
+- [ ] Instalar `PyInstaller`: `pip install pyinstaller` e adicionar ao `requirements.txt`
+- [ ] Criar `firekeeper.spec` com configurações de build (incluir `ffmpeg`, `.env`, `personas/`, `tools/`)
+- [ ] Build inicial: `pyinstaller firekeeper.spec`
+- [ ] Testar executável em máquina limpa (sem `.venv`)
+- [ ] Criar `installer/setup.iss` com Inno Setup:
+  - [ ] Verificar/instalar FFmpeg se ausente
+  - [ ] Verificar/instalar Ollama se ausente
+  - [ ] Criar atalho na área de trabalho para `run.bat`
+  - [ ] Exibir instruções pós-instalação: `ollama pull qwen2.5:7b` e `ollama pull nomic-embed-text`
+- [ ] Documentar processo de build em `docs/Readme_Tools.md`
+
+### Tarefas de Teste
+- [ ] **Teste 1 — Build limpo:** gerar `.exe` e verificar que roda sem `.venv`
+- [ ] **Teste 2 — Instalador:** testar `setup.iss` em máquina sem dependências
+- [ ] **Teste 3 — Fluxo completo pós-instalação:** abrir app, criar persona, ensinar, perguntar
+
+---
+
 ## Resumo de Dependências entre Tools
 
 ```
@@ -656,6 +913,20 @@ ingestor.py
 searcher.py  ←── (ponto de verificação final do pipeline)
 
 (fase posterior) metadata/search/ingestor migram de `local_hash` para `ollama`
+
+intent_parser.py  ←── LLM na ENTRADA (interpreta linguagem natural do usuário)
+       │
+       ├── action: teach  →  downloader → transcriber → metadata_analyzer → formatter → ingestor
+       │
+       └── action: ask    →  qa.py
+                                  │
+                                  ├── searcher.py  (recupera chunks relevantes)
+                                  └── Ollama LLM   (gera resposta com personas/<nome>.md)
+
+app.py (Streamlit — interface standalone)
+       ├── intent_parser.py  (aba Ensinar)
+       ├── qa.py             (aba Perguntar)
+       └── batch_manager     (aba Memórias)
 ```
 
 ---
@@ -670,9 +941,13 @@ searcher.py  ←── (ponto de verificação final do pipeline)
 | 3 | `transcriber.py` | ✅ Concluída |
 | 4 | `playlist_extractor.py` | 🟨 Em progresso (implementação concluída; 2/5 testes) |
 | 5 | `metadata_analyzer.py` | ⬜ Pendente |
+| 5.5 | `intent_parser.py` | ⬜ Pendente |
 | 6 | `formatter.py` | ⬜ Pendente |
 | 7 | `ingestor.py` | ⬜ Pendente |
 | 8 | `searcher.py` | ⬜ Pendente |
+| 8.5 | `qa.py` | ⬜ Pendente |
 | 9 | Pipeline completo | ⬜ Pendente |
 | 10 | Validação final | ⬜ Pendente |
 | 11 | Integração Ollama (depois) | ⬜ Pendente |
+| 12 | App Standalone (Streamlit) | ⬜ Pendente |
+| 13 | Empacotamento e Distribuição | ⬜ Pendente |
