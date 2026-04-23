@@ -1,0 +1,11 @@
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+torch==2.11.0+cu126
+yt-dlp
+openai-whisper
+chromadb
+langchain
+langchain-community
+ollama
+python-frontmatter
+python-dotenv
