@@ -1,6 +1,7 @@
 .venv/
 venv/
 .env
+data/batches/
 data/raw/
 data/index/
 __pycache__/
