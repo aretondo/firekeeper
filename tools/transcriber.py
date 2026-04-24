@@ -171,7 +171,7 @@ def transcribe_audio(input_path: Path, model_name: str, use_vad: bool, device: s
 
     options = {
         "fp16": use_fp16,
-        "verbose": False,
+        "verbose": None,  # None = tqdm progress bar no stderr
     }
 
     prepared_path, temp_to_delete = prepare_audio_for_transcription(input_path, use_vad)

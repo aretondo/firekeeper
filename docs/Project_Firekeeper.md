@@ -317,7 +317,7 @@ METADATA_BACKEND=ollama
 - [x] `tools/ingestor.py`
 - [x] `tools/searcher.py`
 - [x] `tools/qa.py`
-- [ ] `app.py` (Streamlit)
+- [x] `app.py` (Streamlit)
 
 **5. Testes:**
 - [ ] Criar primeira persona: `python tools/persona_manager.py --create romano`

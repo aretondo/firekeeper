@@ -68,6 +68,27 @@ Importante:
 powershell
 python tools/persona_manager.py --create romano
 
+## Como usar a interface Streamlit
+
+### 1) Iniciar o app
+No terminal dentro da raiz do projeto:
+
+powershell
+run.bat
+
+ou:
+
+powershell
+.\.venv\Scripts\streamlit.exe run app.py
+
+### 2) Abas disponíveis
+- **Ensinar** — indique um comando em linguagem natural e execute o pipeline completo.
+- **Perguntar** — selecione a persona e faça uma pergunta com base na memória indexada.
+- **Memórias** — consulte batches, status de tarefas e visualize documentos gerados.
+
+### 3) Dica rápida
+Se você apagou `data/index/` ou refez o índice, o app pode recriar a collection da persona automaticamente na próxima ingestão.
+
 ## Como pedir para o Copilot executar uma tool
 
 Use um pedido direto, sempre com 3 partes:

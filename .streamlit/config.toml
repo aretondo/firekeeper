@@ -1,0 +1,15 @@
+[server]
+headless = true
+port = 8501
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+# Tema base: Streamlit light (padrão)
+# Tema Escuro é injetado via CSS em app_themes.py
+primaryColor      = "#FF4B4B"
+backgroundColor   = "#FFFFFF"
+secondaryBackgroundColor = "#F0F2F6"
+textColor         = "#31333F"
+font              = "sans serif"

@@ -152,11 +152,11 @@ def get_collection(chromadb_path: Path, collection_name: str):
     except Exception as exc:
         emit_error(f"Não foi possível inicializar ChromaDB: {exc}")
 
-    # Collection must already exist (created by persona_manager)
+    # Cria a collection se não existir (ex: após reset do índice)
     try:
-        return client.get_collection(name=collection_name)
-    except Exception:
-        emit_error(f"Collection '{collection_name}' não existe. Crie a persona primeiro com persona_manager.py.")
+        return client.get_or_create_collection(name=collection_name)
+    except Exception as exc:
+        emit_error(f"Não foi possível acessar/criar collection '{collection_name}': {exc}")
 
 
 # ---------------------------------------------------------------------------

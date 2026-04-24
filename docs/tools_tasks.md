@@ -777,25 +777,25 @@ with st.status("Processando...") as status:
 - Botão "Ver transcrição" para abrir o `.md` de um item
 
 ### Tarefas de Implementação
-- [ ] Instalar dependência: `pip install streamlit` e adicionar ao `requirements.txt`
-- [ ] Criar `app.py` na raiz do projeto com estrutura de 3 abas via `st.tabs`
-- [ ] **Aba Ensinar:**
-  - [ ] Integrar `intent_parser.py` para interpretar o comando em linguagem natural
-  - [ ] Executar pipeline em sequência: `downloader → transcriber → formatter → ingestor`
-  - [ ] Usar `st.status` com update por etapa para feedback visual em tempo real
-  - [ ] Rodar etapas longas (Whisper) em thread separada para não bloquear a UI (`threading.Thread` + `st.spinner`)
-  - [ ] Exibir erros com mensagem amigável (sem stack trace para o usuário final)
-- [ ] **Aba Perguntar:**
-  - [ ] Popular dropdown com resultado de `persona_manager.py --list`
-  - [ ] Integrar `qa.py` para gerar a resposta
-  - [ ] Exibir resposta e fontes de forma expansível
-- [ ] **Aba Memórias:**
-  - [ ] Listar batches por persona via `batch_manager`
-  - [ ] Exibir contagem de docs no ChromaDB por persona
-  - [ ] Botão para visualizar transcrição de um item
-- [ ] Criar `run.bat` na raiz para facilitar o start: `streamlit run app.py`
-- [ ] Tratar primeiro acesso sem personas: guiar o usuário a criar a primeira persona
-- [ ] Documentar uso em `docs/Readme_Tools.md`
+- [x] Instalar dependência: `pip install streamlit` e adicionar ao `requirements.txt`
+- [x] Criar `app.py` na raiz do projeto com estrutura de 3 abas via `st.tabs`
+- [x] **Aba Ensinar:**
+  - [x] Integrar `intent_parser.py` para interpretar o comando em linguagem natural
+  - [x] Executar pipeline em sequência: `downloader → transcriber → formatter → ingestor`
+  - [x] Usar `st.status` com update por etapa para feedback visual em tempo real
+  - [x] Rodar etapas longas (Whisper) em thread separada para não bloquear a UI (`threading.Thread` + `st.spinner`)
+  - [x] Exibir erros com mensagem amigável (sem stack trace para o usuário final)
+- [x] **Aba Perguntar:**
+  - [x] Popular dropdown com resultado de `persona_manager.py --list`
+  - [x] Integrar `qa.py` para gerar a resposta
+  - [x] Exibir resposta e fontes de forma expansível
+- [x] **Aba Memórias:**
+  - [x] Listar batches por persona via `batch_manager`
+  - [x] Exibir contagem de docs no ChromaDB por persona
+  - [x] Botão para visualizar transcrição de um item
+- [x] Criar `run.bat` na raiz para facilitar o start: `streamlit run app.py`
+- [x] Tratar primeiro acesso sem personas: guiar o usuário a criar a primeira persona
+- [x] Documentar uso em `docs/Readme_Tools.md`
 
 ### Tarefas de Teste
 - [ ] **Teste 1 — Fluxo Ensinar:** inserir URL de SoundCloud, verificar pipeline end-to-end com feedback visual.
@@ -897,5 +897,5 @@ app.py (Streamlit — interface standalone)
 | 9 | Pipeline completo | ⬜ Pendente |
 | 10 | Validação final | ⬜ Pendente |
 | 11 | Integração Ollama | ✅ Concluída |
-| 12 | App Standalone (Streamlit) | ⬜ Pendente |
+| 12 | App Standalone (Streamlit) | ✅ Concluída |
 | 13 | Empacotamento e Distribuição | ⬜ Pendente |

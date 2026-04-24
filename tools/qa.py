@@ -204,6 +204,7 @@ def extract_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "source_url": chunk.get("source_url", ""),
                 "chunk_index": chunk_index,
                 "score": chunk.get("score", 0),
+                "text": chunk.get("text", ""),
             })
     return sources
 

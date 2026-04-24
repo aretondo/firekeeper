@@ -259,7 +259,7 @@ def download_audio(
                 }
             ],
             "outtmpl": str(output_path),  # Sem extensão, yt-dlp adiciona
-            "quiet": False,
+            "quiet": True,
             "no_warnings": True,
         }
         
