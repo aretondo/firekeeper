@@ -409,101 +409,75 @@ Responda APENAS com o JSON. Sem explicações.
 ```
 
 ### Tarefas de Implementação
-- [ ] Criar `tools/intent_parser.py`
-- [ ] Montar prompt de sistema para o LLM reconhecer as 3 intenções
-- [ ] Garantir que a LLM retorne JSON estrito (usar `format: json` do Ollama)
-- [ ] Parsear e validar o JSON da resposta do LLM por action
-- [ ] Fallback heurístico: se o LLM não retornar JSON válido, detectar URL, palavras-chave "guarda", "pergunta", etc.
-- [ ] Implementar leitura do `.env` para modelo e URL do Ollama
-- [ ] Tratar erros: Ollama indisponível, JSON malformado, ação não reconhecida
-- [ ] Documentar uso da tool em `docs/Readme_Tools.md`
+- [X] Criar `tools/intent_parser.py`
+- [X] Montar prompt de sistema para o LLM reconhecer as 3 intenções
+- [X] Garantir que a LLM retorne JSON estrito (usar `format: json` do Ollama)
+- [X] Parsear e validar o JSON da resposta do LLM por action
+- [X] Fallback heurístico: se o LLM não retornar JSON válido, detectar URL, palavras-chave "guarda", "pergunta", etc.
+- [X] Implementar leitura do `.env` para modelo e URL do Ollama
+- [X] Tratar erros: Ollama indisponível, JSON malformado, ação não reconhecida
+- [X] Documentar uso da tool em `docs/Readme_Tools.md`
 
 ### Tarefas de Teste
-- [ ] **Teste 1 — Intenção "teach" com URL:**
+- [X] **Teste 1 — Intenção "teach" com URL:**
   ```
   python tools/intent_parser.py --message "Guarda esse áudio na memória do Romano: https://soundcloud.com/..."
   ```
   Verificar: JSON com `action: teach`, `url` e `persona` corretos.
-- [ ] **Teste 2 — Intenção "ask":**
+- [X] **Teste 2 — Intenção "ask":**
   ```
   python tools/intent_parser.py --message "O que diz o Romano sobre caridade?"
   ```
   Verificar: JSON com `action: ask` e `question` preenchida.
-- [ ] **Teste 3 — Intenção "list":**
+- [X] **Teste 3 — Intenção "list":**
   Verificar: JSON com `action: list`.
-- [ ] **Teste 4 — Mensagem ambígua:**
+- [X] **Teste 4 — Mensagem ambígua:**
   Verificar: retorna `action: unknown` com `suggestion` útil.
-- [ ] **Teste 5 — Ollama offline:**
+- [X] **Teste 5 — Ollama offline:**
   Verificar: fallback heurístico ativado, JSON ainda retornado sem quebrar.
 
 ---
 
-## FASE 6 — `tools/formatter.py`
+## FASE 6 — `tools/formatter.py` ✅
 
-**Dependência:** Nenhuma externa além do Python padrão + `python-frontmatter`.
+**Dependência:** Ollama (`OLLAMA_METADATA_MODEL`) + batch manifest como fonte de metadados estruturais.
 
-### Especificação
+**Design alterado:** CLI simplificado — lê tudo do batch (título, URL, slug, transcrição via `tool_outputs.transcribe.raw_file`). Chama Ollama para extrair `tags`, `summary` e `speaker_tone`. Fallback heurístico se Ollama indisponível. Elimina necessidade do `metadata_analyzer.py`.
+
+### Especificação (implementada)
 - Argumentos CLI:
-  - `--transcript <caminho.txt>` — transcrição limpa
-  - `--metadata <json_string ou @arquivo.json>` — JSON de metadados (output do `metadata_analyzer.py`)
+  - `--batch-id <id>` — ID do batch (ex: `20260423_154546`)
+  - `--item-index <n>` — índice do item no batch (padrão: 0)
   - `--persona <nome>`
-  - `--title <titulo>`
-  - `--source-url <url>`
-  - `--batch-id <id>`
-- Saída:
-  - Arquivo `data/markdown/<persona>/<slug_titulo>.md` com frontmatter YAML completo
-  - JSON: `{"status": "done", "file": "<caminho>", "id": "<uuid>"}`
-- Formato do arquivo gerado:
-  ```yaml
-  ---
-  id: <uuid-gerado>
-  persona: romano
-  title: "Título"
-  source_url: https://...
-  series_id: batch_20260412_001
-  date: 2026-04-23
-  tags: [tag1, tag2]
-  summary: "Resumo."
-  connections: [doc_id_1, doc_id_2]
-  hash: sha256:<hash_do_conteúdo>
-  status: ready
-  ---
-  [texto transcrito limpo]
-  ```
+- Saída JSON: `{"status":"done","file":"<path>","id":"<doc_id>","tags":[...],"summary":"...","metadata_source":"llm|heuristic"}`
 
 ### Tarefas de Implementação
-- [ ] Criar `tools/formatter.py`
-- [ ] Gerar UUID para o documento
-- [ ] Calcular hash SHA256 do conteúdo da transcrição
-- [ ] Gerar slug do título para usar como nome de arquivo
-- [ ] Aceitar `--metadata` como string JSON direta **ou** como `@caminho/para/arquivo.json`
-- [ ] Usar `python-frontmatter` para serializar o YAML + conteúdo
-- [ ] Criar o diretório `data/markdown/<persona>/` se não existir
-- [ ] Tratar erros: metadados JSON inválido, arquivo TXT não encontrado
-- [ ] Documentar uso da tool em `docs/Readme_Tools.md`
+- [x] Criar `tools/formatter.py`
+- [x] Ler metadados estruturais (title, url, slug, created) direto do batch
+- [x] Ler transcrição via `tool_outputs.transcribe.raw_file` do batch
+- [x] Chamar Ollama para extrair tags/summary/speaker_tone (com fallback heurístico)
+- [x] Calcular hash SHA256 do conteúdo
+- [x] Gerar `doc_id` estável (sha256 de `persona+batch_id+slug`)
+- [x] Escrever YAML frontmatter manualmente (sem `frontmatter.dumps()`)
+- [x] Atualizar batch task `format` → `done` com path do `.md` gerado
+- [ ] Documentar uso em `docs/Readme_Tools.md`
 
 ### Tarefas de Teste
-- [ ] **Teste 1 — Formato básico:**
+- [x] **Teste 1 — Geração real:**
   ```
-  python tools/formatter.py --transcript "data/raw/romano/test_001/<arquivo>.txt" --metadata '{"tags": ["fé"], "summary": "Teste.", "connections": [], "speaker_tone": "didático", "series_id": "test_001"}' --persona romano --title "A Fé e o Livre Arbítrio" --source-url "https://..." --batch-id test_001
+  python tools/formatter.py --batch-id 20260423_154546 --persona romano
   ```
-  Verificar: arquivo `.md` criado em `data/markdown/romano/`, JSON com `status: done` e `id` UUID.
+  Tags LLM: `mediunidade, formacao_moral, espiritismo, caracteristica_mediunica`. Batch task `format: done` ✅
 
-- [ ] **Teste 2 — Verificar YAML:** abrir o `.md` e validar frontmatter (uuid, hash, data, tags, connections).
-
-- [ ] **Teste 3 — Metadata via arquivo:**
-  Salvar metadata em `metadata.json` e usar `--metadata @metadata.json`.
-
-- [ ] **Teste 4 — Idempotência:** rodar duas vezes com o mesmo input. O arquivo deve ser sobrescrito (mesmo UUID se o hash for igual, ou novo UUID?). Definir comportamento e implementar.
-
-- [ ] **Teste 5 — Erro: JSON de metadata inválido:**
-  Verificar JSON de erro.
+- [x] **Teste 2 — Verificar YAML:** frontmatter com `id`, `hash`, `date`, `tags`, `summary`, `speaker_tone`, `status: ready` ✅
+- [ ] **Teste 3 — Fallback heurístico** (Ollama offline)
+- [ ] **Teste 4 — Idempotência:** rodar duas vezes — mesmo `doc_id`, arquivo sobrescrito
 
 ---
 
-## FASE 7 — `tools/ingestor.py`
+## FASE 7 — `tools/ingestor.py` ✅
 
-**Dependência (modo atual):** ChromaDB. Sem Ollama por enquanto.
+**Dependência:** ChromaDB + Ollama (`nomic-embed-text:latest`). Implementado com embeddings reais desde o início (FASE 11.3 já incorporada).
 
 ### Especificação
 - Argumentos CLI:
@@ -517,39 +491,28 @@ Responda APENAS com o JSON. Sem explicações.
 - Saída JSON: `{"status": "done", "doc_id": "<uuid>", "chunks_inserted": <n>, "collection": "<nome>"}`
 
 ### Tarefas de Implementação
-- [ ] Criar `tools/ingestor.py`
-- [ ] Implementar leitura do `.md` com `python-frontmatter`
-- [ ] Implementar chunking por tamanho de caracteres (configurável via `.env`, padrão: 1500 chars, overlap: 150)
-- [ ] Implementar função de embedding local determinística (mesma dimensão fixa para todos os chunks)
-- [ ] Inserir chunks no ChromaDB com `metadatas` contendo: `doc_id`, `persona`, `title`, `tags`, `source_url`, `chunk_index`
-- [ ] Verificar se o documento já existe (mesmo `doc_id`) e atualizar em vez de duplicar (upsert)
-- [ ] Tratar erros: collection não existe, embedding inconsistente, arquivo mal formatado
+- [x] Criar `tools/ingestor.py`
+- [x] Implementar leitura do `.md` com `python-frontmatter`
+- [x] Implementar chunking por tamanho de caracteres (configurável via `.env`, padrão: 1500 chars, overlap: 150)
+- [x] Embeddings via Ollama `nomic-embed-text:latest` (fallback: `local_hash`)
+- [x] Inserir chunks no ChromaDB com `metadatas` contendo: `doc_id`, `persona`, `title`, `tags`, `source_url`, `chunk_index`
+- [x] Upsert — não duplica chunks com mesmo `doc_id`
+- [x] Atualizar batch manifest: tasks `chunk` + `embed` → `done` após ingestão
+- [x] Tratar erros: collection não existe, embedding inconsistente, arquivo mal formatado
 - [ ] Documentar uso da tool em `docs/Readme_Tools.md`
 
 ### Tarefas de Teste
-- [ ] **Teste 1 — Ingestão básica:**
-  ```
-  python tools/ingestor.py --file "data/markdown/romano/<arquivo>.md" --collection romano
-  ```
-  Verificar: JSON com `chunks_inserted > 0`.
-
-- [ ] **Teste 2 — Verificar no ChromaDB:** consultar a collection via Python para confirmar que os chunks estão lá com os metadados corretos.
-
-- [ ] **Teste 3 — Idempotência (upsert):** rodar a ingestão duas vezes com o mesmo arquivo. Verificar que não duplica chunks.
-
-- [ ] **Teste 4 — Múltiplos arquivos:** ingerir 2-3 arquivos e confirmar contagem de chunks correta.
-
-- [ ] **Teste 5 — Erro: collection inexistente:**
-  ```
-  python tools/ingestor.py --file "<arquivo>.md" --collection nao_existe
-  ```
-  Verificar JSON de erro.
+- [x] **Teste 1 — Ingestão básica:** `232_reuniao_22042026.md` → 23 chunks, `embedding_backend: ollama`
+- [x] **Teste 2 — Batch atualizado:** tasks `chunk` + `embed` marcadas `done` no batch `20260423_154546`
+- [ ] **Teste 3 — Idempotência (upsert):** rodar a ingestão duas vezes com o mesmo arquivo.
+- [ ] **Teste 4 — Múltiplos arquivos:** ingerir 2-3 arquivos.
+- [ ] **Teste 5 — Erro: collection inexistente.**
 
 ---
 
-## FASE 8 — `tools/searcher.py`
+## FASE 8 — `tools/searcher.py` ✅
 
-**Dependência (modo atual):** ChromaDB com dados ingeridos pelo backend `local_hash`.
+**Dependência:** ChromaDB com dados ingeridos pelo backend `ollama` (`nomic-embed-text:latest`).
 
 ### Especificação
 - Argumentos CLI:
@@ -575,33 +538,21 @@ Responda APENAS com o JSON. Sem explicações.
   ```
 
 ### Tarefas de Implementação
-- [ ] Criar `tools/searcher.py`
-- [ ] Gerar embedding da query com o mesmo backend local (`local_hash`) usado no `ingestor.py`
-- [ ] Executar busca vetorial no ChromaDB (`collection.query`)
-- [ ] Mapear resultados para o formato JSON de saída (incluindo `score` de similaridade)
+- [x] Criar `tools/searcher.py`
+- [x] Gerar embedding da query com Ollama `nomic-embed-text:latest` (fallback: `local_hash`)
+- [x] Executar busca vetorial no ChromaDB (`collection.query`)
+- [x] Mapear resultados para o formato JSON de saída (incluindo `score` de similaridade)
+- [x] Tratar coleção vazia, query vazia, coleção inexistente
+- [x] Implementar leitura do `.env`
 - [ ] Implementar fallback para busca por keywords se ChromaDB retornar vazio
-- [ ] Implementar leitura do `.env`
-- [ ] Tratar erros: collection vazia, query vazia, collection inexistente
 - [ ] Documentar uso da tool em `docs/Readme_Tools.md`
 
 ### Tarefas de Teste
-- [ ] **Teste 1 — Busca básica:**
-  ```
-  python tools/searcher.py --query "fé e livre arbítrio" --collection romano --top-k 3
-  ```
-  Verificar: JSON com resultados relevantes e scores de similaridade.
-
-- [ ] **Teste 2 — Relevância:** avaliar subjetivamente se os chunks retornados são pertinentes à query.
-
-- [ ] **Teste 3 — Query sem resultado relevante:**
-  Buscar por algo completamente fora do contexto (ex: "receita de bolo").
-  Verificar: retorna JSON com `results: []` ou resultados com scores baixos (não erros).
-
-- [ ] **Teste 4 — top-k variável:**
-  Testar com `--top-k 1` e `--top-k 10`.
-
-- [ ] **Teste 5 — Erro: collection inexistente:**
-  Verificar JSON de erro.
+- [x] **Teste 1 — Busca básica:** query "formacao moral do medium" → chunks 1 e 7 (exatamente sobre formação moral do médium) com `embedding_backend: ollama`
+- [x] **Teste 2 — Relevância:** top-2 resultados contêm trecho literal "formação moral do médium" — busca semântica funcionando.
+- [ ] **Teste 3 — Query fora do contexto** (ex: "receita de bolo")
+- [ ] **Teste 4 — top-k variável**
+- [ ] **Teste 5 — Erro: collection inexistente**
 
 ---
 
@@ -636,30 +587,30 @@ Responda APENAS com o JSON. Sem explicações.
   ```
 
 ### Tarefas de Implementação
-- [ ] Criar `tools/qa.py`
-- [ ] Implementar leitura do system prompt de `personas/<nome>.md`
-- [ ] Chamar `searcher.py` como subprocess (manter contrato JSON) ou importar como módulo
-- [ ] Montar prompt RAG: system prompt + chunks formatados + pergunta do usuário
-- [ ] Chamar Ollama via Python SDK (`ollama`)
-- [ ] Extrair e formatar `sources` a partir dos metadados dos chunks
-- [ ] Tratar caso onde `results` do searcher está vazio (responder que não há memória suficiente)
-- [ ] Implementar leitura do `.env`
-- [ ] Tratar erros: persona não existe, Ollama offline, collection vazia
+- [x] Criar `tools/qa.py`
+- [x] Implementar leitura do system prompt de `personas/<nome>.md`
+- [x] Chamar `searcher.py` como subprocess (manter contrato JSON) ou importar como módulo
+- [x] Montar prompt RAG: system prompt + chunks formatados + pergunta do usuário
+- [x] Chamar Ollama via Python SDK (`ollama`)
+- [x] Extrair e formatar `sources` a partir dos metadados dos chunks
+- [x] Tratar caso onde `results` do searcher está vazio (responder que não há memória suficiente)
+- [x] Implementar leitura do `.env`
+- [x] Tratar erros: persona não existe, Ollama offline, collection vazia
 - [ ] Documentar uso da tool em `docs/Readme_Tools.md`
 
 ### Tarefas de Teste
-- [ ] **Teste 1 — Pergunta com contexto disponível:**
+- [x] **Teste 1 — Pergunta com contexto disponível:**
   ```
   python tools/qa.py --persona romano --question "O que diz o Romano sobre caridade?"
   ```
-  Verificar: resposta gerada no tom da persona, `sources` com títulos e URLs reais.
-- [ ] **Teste 2 — Pergunta sem contexto relevante:**
-  Verificar: resposta honesta informando que não há memória sobre o tema (sem inventar).
+  Verificar: resposta gerada no tom da persona, `sources` com títulos e URLs reais. ✅
+- [x] **Teste 2 — Pergunta sem contexto relevante:**
+  Verificar: resposta honesta informando que não há memória sobre o tema (sem inventar). ✅
 - [ ] **Teste 3 — Qualidade da resposta:** avaliar subjetivamente se o tom e conteúdo condizem com a persona.
-- [ ] **Teste 4 — Ollama offline:**
-  Verificar: JSON de erro claro.
-- [ ] **Teste 5 — Persona não existe:**
-  Verificar: JSON de erro.
+- [x] **Teste 4 — Ollama offline:**
+  Verificar: JSON de erro claro. ✅
+- [x] **Teste 5 — Persona não existe:**
+  Verificar: JSON de erro. ✅
 
 ---
 
@@ -730,19 +681,19 @@ Responda APENAS com o JSON. Sem explicações.
 **Objetivo:** substituir os backends locais por modelos reais quando as tools já estiverem estáveis.
 
 ### 11.1 — Dependências Externas (adiadas)
-- [ ] Verificar se Ollama está instalado: `ollama --version`
+- [X] Verificar se Ollama está instalado: `ollama --version`
   - Se ausente: `winget install Ollama.Ollama`
-- [ ] Verificar se Ollama está rodando: `ollama list`
-- [ ] Pull do modelo principal: `ollama pull qwen2.5:7b`
-- [ ] Pull do modelo de embeddings: `ollama pull nomic-embed-text`
-- [ ] Confirmar modelos disponíveis: `ollama list`
+- [X] Verificar se Ollama está rodando: `ollama list`
+- [X] Pull do modelo principal: `ollama pull llama3.1:8b` _(qwen2.5:7b não instalado; usando llama3.1:8b)_
+- [X] Pull do modelo de embeddings: `ollama pull nomic-embed-text:latest`
+- [X] Confirmar modelos disponíveis: `ollama list`
 
 ### 11.2 — Ajustes de Configuração
-- [ ] Atualizar `.env`:
+- [X] Atualizar `.env`:
   ```env
   OLLAMA_BASE_URL=http://localhost:11434
-  OLLAMA_MODEL=qwen2.5:7b
-  OLLAMA_EMBED_MODEL=nomic-embed-text
+  OLLAMA_MODEL=llama3.1:8b
+  OLLAMA_EMBED_MODEL=nomic-embed-text:latest
   EMBEDDING_BACKEND=ollama
   METADATA_BACKEND=ollama
   ```
@@ -941,7 +892,7 @@ app.py (Streamlit — interface standalone)
 | 3 | `transcriber.py` | ✅ Concluída |
 | 4 | `playlist_extractor.py` | 🟨 Em progresso (implementação concluída; 2/5 testes) |
 | 5 | `metadata_analyzer.py` | ⬜ Pendente |
-| 5.5 | `intent_parser.py` | ⬜ Pendente |
+| 5.5 | `intent_parser.py` | ✅ Concluída |
 | 6 | `formatter.py` | ⬜ Pendente |
 | 7 | `ingestor.py` | ⬜ Pendente |
 | 8 | `searcher.py` | ⬜ Pendente |

@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Ingest a canonical markdown file into ChromaDB.
+
+CLI:
+  --file <caminho.md>       Markdown file with YAML frontmatter
+  --collection <nome>       Target ChromaDB collection (must exist)
+
+Output contract:
+  Success: {"status":"done","doc_id":"<uuid>","chunks_inserted":<n>,"collection":"<nome>"}
+  Error:   {"error":"...","step":"ingestor"}
+
+Embedding backend (set via EMBEDDING_BACKEND in .env):
+  ollama      — uses nomic-embed-text via Ollama (default when model available)
+  local_hash  — deterministic hash-based fallback (no external dependency)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import frontmatter
+from dotenv import load_dotenv
+
+STEP_NAME = "ingestor"
+
+# batch_manager lives in the same tools/ directory
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from batch_manager import update_item_task_status, find_batch_item_for_audio, AppConfig as BatchConfig
+    _BATCH_MANAGER_AVAILABLE = True
+except ImportError:
+    _BATCH_MANAGER_AVAILABLE = False
+EMBEDDING_DIM_HASH = 384  # fixed dim for local_hash backend
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def emit(payload: dict[str, Any], exit_code: int = 0) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+    raise SystemExit(exit_code)
+
+
+def emit_error(message: str, exit_code: int = 1) -> None:
+    emit({"error": message, "step": STEP_NAME}, exit_code=exit_code)
+
+
+def log_stderr(message: str) -> None:
+    print(f"[{STEP_NAME}] {message}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict[str, Any]:
+    root = Path(__file__).resolve().parent.parent
+    load_dotenv(root / ".env")
+    return {
+        "root": root,
+        "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
+        "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
+        "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
+        "chunk_size": int(os.getenv("CHUNK_SIZE", "1500")),
+        "chunk_overlap": int(os.getenv("CHUNK_OVERLAP", "150")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Chunking
+# ---------------------------------------------------------------------------
+
+def chunk_text(text: str, chunk_size: int, overlap: int) -> list[str]:
+    """Split text into overlapping character-level chunks."""
+    chunks: list[str] = []
+    start = 0
+    text = text.strip()
+    while start < len(text):
+        end = start + chunk_size
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        if end >= len(text):
+            break
+        start = end - overlap
+    return chunks
+
+
+# ---------------------------------------------------------------------------
+# Embeddings
+# ---------------------------------------------------------------------------
+
+def _local_hash_embed(texts: list[str]) -> list[list[float]]:
+    """Deterministic hash-based embedding for testing without Ollama."""
+    result: list[list[float]] = []
+    for text in texts:
+        digest = hashlib.sha256(text.encode()).digest()
+        # Repeat digest to fill EMBEDDING_DIM_HASH floats in [-1, 1]
+        raw = (digest * (EMBEDDING_DIM_HASH // len(digest) + 1))[:EMBEDDING_DIM_HASH]
+        vec = [(b / 127.5) - 1.0 for b in raw]
+        result.append(vec)
+    return result
+
+
+def _ollama_embed(texts: list[str], model: str, base_url: str) -> list[list[float]]:
+    """Generate embeddings via Ollama nomic-embed-text."""
+    try:
+        import ollama as ollama_sdk
+    except ImportError:
+        raise RuntimeError("ollama SDK não instalado: pip install ollama")
+
+    result: list[list[float]] = []
+    for text in texts:
+        resp = ollama_sdk.embeddings(model=model, prompt=text)
+        result.append(resp["embedding"])
+    return result
+
+
+def embed_texts(texts: list[str], cfg: dict[str, Any]) -> list[list[float]]:
+    backend = cfg["embedding_backend"]
+    if backend == "ollama":
+        try:
+            log_stderr(f"gerando embeddings com ollama ({cfg['ollama_embed_model']})")
+            return _ollama_embed(texts, cfg["ollama_embed_model"], cfg["ollama_base_url"])
+        except Exception as exc:
+            log_stderr(f"ollama embed falhou ({exc}), usando local_hash")
+            return _local_hash_embed(texts)
+    return _local_hash_embed(texts)
+
+
+# ---------------------------------------------------------------------------
+# ChromaDB
+# ---------------------------------------------------------------------------
+
+def get_collection(chromadb_path: Path, collection_name: str):
+    try:
+        import chromadb
+    except ImportError:
+        emit_error("chromadb não instalado: pip install chromadb")
+
+    chromadb_path.mkdir(parents=True, exist_ok=True)
+    try:
+        client = chromadb.PersistentClient(path=str(chromadb_path))
+    except Exception as exc:
+        emit_error(f"Não foi possível inicializar ChromaDB: {exc}")
+
+    # Collection must already exist (created by persona_manager)
+    try:
+        return client.get_collection(name=collection_name)
+    except Exception:
+        emit_error(f"Collection '{collection_name}' não existe. Crie a persona primeiro com persona_manager.py.")
+
+
+# ---------------------------------------------------------------------------
+# Ingest
+# ---------------------------------------------------------------------------
+
+def ingest(file_path: Path, collection_name: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    if not file_path.exists():
+        emit_error(f"Arquivo não encontrado: {file_path}")
+
+    # Parse frontmatter + content
+    try:
+        post = frontmatter.load(str(file_path))
+    except Exception as exc:
+        emit_error(f"Falha ao parsear frontmatter do arquivo: {exc}")
+
+    content: str = post.content.strip()
+    if not content:
+        emit_error("Arquivo não contém conteúdo após o frontmatter.")
+
+    meta = dict(post.metadata)
+    doc_id: str = str(meta.get("id", ""))
+    if not doc_id:
+        # Derive a stable ID from file path
+        doc_id = hashlib.sha256(str(file_path).encode()).hexdigest()[:32]
+
+    title = str(meta.get("title", file_path.stem))
+    persona = str(meta.get("persona", ""))
+    source_url = str(meta.get("source_url", ""))
+    tags = meta.get("tags", [])
+    tags_str = ",".join(tags) if isinstance(tags, list) else str(tags)
+
+    # Chunk
+    chunks = chunk_text(content, cfg["chunk_size"], cfg["chunk_overlap"])
+    if not chunks:
+        emit_error("Nenhum chunk gerado. Verifique o conteúdo do arquivo.")
+
+    log_stderr(f"doc_id={doc_id} chunks={len(chunks)} backend={cfg['embedding_backend']}")
+
+    # Embed
+    embeddings = embed_texts(chunks, cfg)
+
+    # Prepare ChromaDB upsert
+    collection = get_collection(cfg["chromadb_path"], collection_name)
+
+    ids = [f"{doc_id}_chunk{i}" for i in range(len(chunks))]
+    metadatas = [
+        {
+            "doc_id": doc_id,
+            "persona": persona,
+            "title": title,
+            "tags": tags_str,
+            "source_url": source_url,
+            "chunk_index": i,
+            "file_path": str(file_path),
+        }
+        for i in range(len(chunks))
+    ]
+
+    try:
+        collection.upsert(
+            ids=ids,
+            documents=chunks,
+            embeddings=embeddings,
+            metadatas=metadatas,
+        )
+    except Exception as exc:
+        emit_error(f"Falha ao inserir chunks no ChromaDB: {exc}")
+
+    log_stderr(f"upsert concluído: {len(chunks)} chunks na collection '{collection_name}'")
+
+    # Update batch tasks: chunk + embed → done
+    batch_update = _update_batch_tasks(meta, persona, cfg)
+
+    return {
+        "status": "done",
+        "doc_id": doc_id,
+        "chunks_inserted": len(chunks),
+        "collection": collection_name,
+        "title": title,
+        "embedding_backend": cfg["embedding_backend"],
+        "batch_updated": batch_update,
+    }
+
+
+def _update_batch_tasks(meta: dict[str, Any], persona: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Mark chunk + embed tasks as done in the batch manifest, if resolvable."""
+    if not _BATCH_MANAGER_AVAILABLE:
+        log_stderr("batch_manager indisponível, pulando atualização de batch")
+        return {"skipped": True, "reason": "batch_manager unavailable"}
+
+    # Prefer series_id from frontmatter (set by formatter.py)
+    batch_id: str = str(meta.get("series_id", "")).strip()
+    item_index: int | None = None
+
+    if batch_id:
+        # Try to find item index via downloaded_file or source_url match
+        source_url = str(meta.get("source_url", ""))
+        try:
+            batch_cfg = BatchConfig()
+            from batch_manager import load_batch
+            batch = load_batch(batch_id, persona, batch_cfg)
+            for item in batch.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                item_url = str(item.get("url", ""))
+                item_slug = str(item.get("slug", ""))
+                title_slug = str(meta.get("title", "")).lower().replace(" ", "_")
+                if (source_url and item_url == source_url) or item_slug in title_slug:
+                    item_index = int(item.get("index", 0))
+                    break
+        except Exception as exc:
+            log_stderr(f"batch lookup falhou: {exc}")
+
+    # Fallback: scan batches by file_path stored in frontmatter
+    if batch_id and item_index is None:
+        file_path_str = str(meta.get("file_path", ""))
+        if file_path_str:
+            try:
+                batch_cfg = BatchConfig()
+                audio_path = Path(file_path_str)
+                match = find_batch_item_for_audio(persona, audio_path, batch_cfg)
+                if match:
+                    batch_id = match["batch_id"]
+                    item_index = match["item_index"]
+            except Exception as exc:
+                log_stderr(f"find_batch_item_for_audio falhou: {exc}")
+
+    if not batch_id or item_index is None:
+        log_stderr("batch_id ou item_index não encontrado, pulando atualização de batch")
+        return {"skipped": True, "reason": "batch item not resolved"}
+
+    updated_tasks: list[str] = []
+    try:
+        batch_cfg = BatchConfig()
+        for task in ("chunk", "embed"):
+            update_item_task_status(
+                batch_id=batch_id,
+                persona=persona,
+                item_index=item_index,
+                task_name=task,
+                new_status="done",
+                cfg=batch_cfg,
+            )
+            updated_tasks.append(task)
+        log_stderr(f"batch {batch_id} item {item_index}: tasks {updated_tasks} → done")
+        return {"batch_id": batch_id, "item_index": item_index, "tasks_updated": updated_tasks}
+    except Exception as exc:
+        log_stderr(f"falha ao atualizar batch tasks: {exc}")
+        return {"skipped": True, "reason": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Ingere um arquivo .md canônico no ChromaDB",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Exemplos:
+  python tools/ingestor.py --file data/markdown/romano/reuniao_232.md --collection romano
+""",
+    )
+    parser.add_argument("--file", required=True, help="Caminho para o arquivo .md com frontmatter")
+    parser.add_argument("--collection", required=True, help="Nome da collection ChromaDB")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_config()
+    file_path = Path(args.file)
+    if not file_path.is_absolute():
+        file_path = cfg["root"] / file_path
+    result = ingest(file_path, args.collection, cfg)
+    emit(result)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        emit_error(f"Falha inesperada: {exc}")
