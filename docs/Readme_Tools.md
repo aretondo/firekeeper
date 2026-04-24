@@ -253,37 +253,160 @@ python tools/downloader.py --resume <batch_id> --persona romano
 
 Resultado: todos os items pendentes são baixados
 
-## tools/metadata_analyzer.py
-- Status: pendente
-- Objetivo: gerar metadados (modo heuristico local, por enquanto)
-- Entradas principais: --title, --transcript, --persona
-- Saida esperada: JSON com tags, summary, connections, speaker_tone
+## tools/intent_parser.py
+- Status: ✅ implementada
+- Objetivo: interpretar mensagem em linguagem natural e retornar intenção estruturada (teach/ask/list/unknown)
+- Entradas principais: --message, --persona (opcional)
+- Saida esperada: JSON com action, persona, url ou question conforme a ação
+- Depends: Ollama (`OLLAMA_MODEL`); fallback heurístico se Ollama offline
+
+### Como usar intent_parser.py
+
+**1) Detectar intenção de ensinar:**
+
+powershell
+python tools/intent_parser.py --message "Guarda esse áudio na memória do Romano: https://soundcloud.com/..."
+
+Retorno: `{"action": "teach", "persona": "romano", "url": "https://...", "note": ""}`
+
+**2) Detectar intenção de perguntar:**
+
+powershell
+python tools/intent_parser.py --message "O que diz o Romano sobre caridade?"
+
+Retorno: `{"action": "ask", "persona": "romano", "question": "O que diz o Romano sobre caridade?"}`
+
+**3) Com Ollama offline — fallback heurístico:**
+- Detecta URLs para `teach`, palavras-chave como "pergunta"/"o que" para `ask`
+- Retorna JSON válido mesmo sem LLM
 
 ## tools/formatter.py
-- Status: pendente
-- Objetivo: gerar markdown canonico com frontmatter
-- Entradas principais: --transcript, --metadata, --persona, --title, --source-url, --batch-id
-- Saida esperada: JSON com file e id
+- Status: ✅ implementada
+- Objetivo: converter batch + transcrição bruta em `.md` canônico com frontmatter YAML
+- Entradas principais: --batch-id, --item-index (padrão: 0), --persona
+- Saida esperada: JSON com file, id, tags, summary, metadata_source
+- Depends: Ollama (`OLLAMA_METADATA_MODEL`) para extração de tags/resumo; fallback heurístico
+
+### Como usar formatter.py
+
+**1) Formatar item de um batch:**
+
+powershell
+python tools/formatter.py --batch-id 20260423_154546 --persona romano
+
+Resultado:
+- Lê título, URL, slug e caminho do `_raw.txt` direto do batch
+- Chama `llama3.1:8b` para extrair tags, resumo e tom
+- Gera `data/markdown/romano/<slug>.md` com frontmatter YAML completo
+- Atualiza task `format` → `done` no batch
+- Retorna JSON com `status: done`, `file`, `id`, `tags`, `summary`
+
+**Exemplo real validado:**
+
+powershell
+python tools/formatter.py --batch-id 20260423_154546 --persona romano
+
+Retorno validado:
+- `status: done`
+- `metadata_source: llm`
+- Tags geradas: `mediunidade, formacao_moral, espiritismo, caracteristica_mediunica`
+- Arquivo: `data/markdown/romano/232_reuniao_22042026.md`
 
 ## tools/ingestor.py
-- Status: pendente
-- Objetivo: quebrar conteudo em chunks e inserir no ChromaDB
+- Status: ✅ implementada
+- Objetivo: quebrar `.md` em chunks, gerar embeddings e inserir no ChromaDB
 - Entradas principais: --file, --collection
-- Saida esperada: JSON com doc_id, chunks_inserted, collection
+- Saida esperada: JSON com doc_id, chunks_inserted, collection, embedding_backend
+- Depends: Ollama (`nomic-embed-text:latest`) para embeddings; fallback `local_hash`
+
+### Como usar ingestor.py
+
+**1) Ingerir arquivo markdown:**
+
+powershell
+python tools/ingestor.py --file data/markdown/romano/232_reuniao_22042026.md --collection romano
+
+Resultado:
+- Faz chunking do conteúdo (1500 chars, overlap 150)
+- Gera embeddings com `nomic-embed-text:latest` (768 dim)
+- Upsert dos chunks no ChromaDB (não duplica se mesmo `doc_id`)
+- Atualiza tasks `chunk` + `embed` → `done` no batch
+- Retorna JSON com `chunks_inserted` e `embedding_backend`
+
+**Exemplo real validado:**
+- 23 chunks inseridos na collection `romano`
+- `embedding_backend: ollama` (768-dim)
+
+**Atenção — dimensão de embedding:**
+A dimensão é fixada na primeira inserção. Se mudar de `local_hash` (384-dim) para `ollama` (768-dim), é necessário deletar e recriar a collection:
+
+powershell
+python -c "import chromadb; c=chromadb.PersistentClient(path='data/index'); c.delete_collection('romano'); c.create_collection('romano')"
 
 ## tools/searcher.py
-- Status: pendente
-- Objetivo: buscar chunks relevantes por query na collection
-- Entradas principais: --query, --collection, --top-k
-- Saida esperada: JSON com lista de resultados
+- Status: ✅ implementada
+- Objetivo: buscar chunks relevantes por query semântica na collection ChromaDB
+- Entradas principais: --query, --collection, --top-k (padrão: 5)
+- Saida esperada: JSON com lista de resultados (chunk_id, doc_id, title, source_url, score, text)
+- Depends: Ollama (`nomic-embed-text:latest`) para embedding da query; fallback `local_hash`
 
-## Ordem de implementacao recomendada
+### Como usar searcher.py
 
-1. tools/persona_manager.py
-2. tools/downloader.py
-3. tools/transcriber.py
-4. tools/playlist_extractor.py
-5. tools/metadata_analyzer.py
-6. tools/formatter.py
-7. tools/ingestor.py
-8. tools/searcher.py
+**1) Busca semântica:**
+
+powershell
+python tools/searcher.py --query "formação moral do médium" --collection romano --top-k 5
+
+Resultado: JSON com os 5 chunks mais relevantes, cada um com `score`, `text` e metadados
+
+**Exemplo real validado:**
+- Query: "formacao moral do medium"
+- Top resultado: chunk 1 com trecho literal sobre "formação moral do médium"
+- `embedding_backend: ollama`
+
+## tools/qa.py
+- Status: ✅ implementada
+- Objetivo: responder perguntas em linguagem natural usando RAG sobre a memória da persona
+- Entradas principais: --persona, --question, --top-k (padrão: 5)
+- Saida esperada: JSON com answer, sources (title, source_url, chunk_index, score), chunks_used
+- Depends: `searcher.py` (import direto), Ollama (`OLLAMA_MODEL`)
+
+### Como usar qa.py
+
+**1) Fazer pergunta a uma persona:**
+
+powershell
+python tools/qa.py --persona romano --question "O que o Romano fala sobre a formação do médium?"
+
+Resultado:
+- Busca os top-5 chunks relevantes via `searcher.py`
+- Monta prompt RAG com system prompt da persona + contexto + pergunta
+- Chama `llama3.1:8b` para gerar a resposta
+- Retorna JSON com `answer` e `sources[]`
+
+**2) Com topicó não indexado:**
+- LLM responde honestamente que não há informação sobre o tema na memória
+
+**3) Erros tratados:**
+- Persona inexistente → `{"error": "Persona 'x' não encontrada...", "step": "qa"}`
+- Ollama offline/modelo inválido → `{"error": "Ollama indisponível...", "step": "qa"}`
+
+## Ordem de execução do pipeline completo
+
+```
+1. persona_manager.py --create <nome>       # criar persona
+2. downloader.py --url <url> --persona <n>  # baixar áudio + criar batch
+3. transcriber.py --input <mp3> --persona <n>  # transcrever com Whisper
+4. formatter.py --batch-id <id> --persona <n>  # gerar .md + extrair metadados via LLM
+5. ingestor.py --file <md> --collection <n>    # chunking + embeddings + ChromaDB
+6. searcher.py --query "<q>" --collection <n>  # validar busca semântica
+7. qa.py --persona <n> --question "<q>"        # resposta RAG via LLM
+```
+
+### Para perguntas em linguagem natural (via app):
+
+```
+intent_parser.py --message "<texto>"  # detecta ação
+  ├─ action: teach → downloader → transcriber → formatter → ingestor
+  └─ action: ask   → qa.py
+```

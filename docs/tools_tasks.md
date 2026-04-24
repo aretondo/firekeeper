@@ -312,7 +312,9 @@
 
 ---
 
-## FASE 5 — `tools/metadata_analyzer.py`
+## FASE 5 — `tools/metadata_analyzer.py` 🚫 CANCELADA
+
+> **Esta fase foi absorvida pelo `formatter.py` (FASE 6).** A extração de tags, resumo e tom do locutor é feita diretamente pelo `formatter.py` via Ollama, eliminando a necessidade desta ferramenta separada. As tarefas abaixo são mantidas apenas como referência histórica.
 
 **Dependência (modo atual):** ChromaDB com ao menos uma collection existente. Sem Ollama por enquanto.
 
@@ -624,10 +626,9 @@ Responda APENAS com o JSON. Sem explicações.
   Executar em sequência:
   1. `downloader.py` → MP3
   2. `transcriber.py` → `_raw.txt` + `_timestamp.txt`
-  3. `metadata_analyzer.py` → JSON de metadados
-  4. `formatter.py` → MD canônico
-  5. `ingestor.py` → ChromaDB
-  6. `searcher.py` → verificar se o conteúdo é encontrável
+  3. `formatter.py` → MD canônico (tags/resumo via Ollama)
+  4. `ingestor.py` → ChromaDB
+  5. `searcher.py` → verificar se o conteúdo é encontrável
 
   Verificar: cada step retorna JSON com `status: done`, sem erros em cadeia.
 
@@ -638,10 +639,9 @@ Responda APENAS com o JSON. Sem explicações.
   2. Loop nos items `pending` do manifesto:
      - `downloader.py`
      - `transcriber.py`
-     - `metadata_analyzer.py`
      - `formatter.py`
      - `ingestor.py`
-  3. Atualizar tasks do item no manifesto por etapa (`download`, `transcribe`, ...)
+  3. Atualizar tasks do item no manifesto por etapa (`download`, `transcribe`, `format`, `chunk`, `embed`)
   4. `searcher.py` para validar os 3 documentos
 
 - [ ] **Teste de Retomabilidade:** interromper o batch no meio, marcar 1 item como `done` manualmente, reiniciar o pipeline. Verificar que o item `done` é pulado.
@@ -699,13 +699,13 @@ Responda APENAS com o JSON. Sem explicações.
   ```
 
 ### 11.3 — Migração de Ferramentas
-- [ ] `metadata_analyzer.py`: trocar heurística local por extração via LLM (JSON estrito)
-- [ ] `ingestor.py`: trocar `local_hash` por embeddings `nomic-embed-text`
-- [ ] `searcher.py`: gerar embedding de query com `nomic-embed-text`
+- [x] `ingestor.py`: usa embeddings `nomic-embed-text` (768-dim) via Ollama ✅
+- [x] `searcher.py`: gera embedding de query com `nomic-embed-text` ✅
+- [x] `formatter.py`: extrai tags/resumo/tom via `llama3.1:8b` ✅
 
 ### 11.4 — Retestes após migração
-- [ ] Reexecutar testes das fases 5, 7 e 8 com backend Ollama
-- [ ] Reexecutar Fase 9 completa e comparar qualidade semântica vs. `local_hash`
+- [x] Reexecutar testes das fases 7 e 8 com backend Ollama ✅
+- [ ] Reexecutar Fase 9 completa e comparar qualidade semântica
 - [ ] Ajustar chunk size/top_k após validação de relevância
 
 ---
@@ -781,7 +781,7 @@ with st.status("Processando...") as status:
 - [ ] Criar `app.py` na raiz do projeto com estrutura de 3 abas via `st.tabs`
 - [ ] **Aba Ensinar:**
   - [ ] Integrar `intent_parser.py` para interpretar o comando em linguagem natural
-  - [ ] Executar pipeline em sequência: `downloader → transcriber → metadata_analyzer → formatter → ingestor`
+  - [ ] Executar pipeline em sequência: `downloader → transcriber → formatter → ingestor`
   - [ ] Usar `st.status` com update por etapa para feedback visual em tempo real
   - [ ] Rodar etapas longas (Whisper) em thread separada para não bloquear a UI (`threading.Thread` + `st.spinner`)
   - [ ] Exibir erros com mensagem amigável (sem stack trace para o usuário final)
@@ -852,10 +852,7 @@ downloader.py  ←── playlist_extractor.py (gera o manifesto)
 transcriber.py
        │
        ▼
-metadata_analyzer.py  ←── searcher.py (usa RAG para connections)
-       │
-       ▼
-formatter.py
+formatter.py  (tags/resumo via llama3.1:8b — absorveu metadata_analyzer)
        │
        ▼
 ingestor.py
@@ -888,17 +885,17 @@ app.py (Streamlit — interface standalone)
 | :--- | :--- | :---: |
 | 0 | Ambiente e configuração | ✅ Concluída |
 | 1 | `persona_manager.py` | ✅ Concluída |
-| 2 | `downloader.py` | 🟨 Em progresso (implementação concluída; faltam testes negativos e integração de tasks por etapa nas próximas tools) |
+| 2 | `downloader.py` | 🟨 Em progresso (implementação concluída; faltam testes negativos) |
 | 3 | `transcriber.py` | ✅ Concluída |
 | 4 | `playlist_extractor.py` | 🟨 Em progresso (implementação concluída; 2/5 testes) |
-| 5 | `metadata_analyzer.py` | ⬜ Pendente |
+| 5 | `metadata_analyzer.py` | 🚫 Cancelada — absorvida pelo `formatter.py` |
 | 5.5 | `intent_parser.py` | ✅ Concluída |
-| 6 | `formatter.py` | ⬜ Pendente |
-| 7 | `ingestor.py` | ⬜ Pendente |
-| 8 | `searcher.py` | ⬜ Pendente |
-| 8.5 | `qa.py` | ⬜ Pendente |
+| 6 | `formatter.py` | ✅ Concluída |
+| 7 | `ingestor.py` | ✅ Concluída |
+| 8 | `searcher.py` | ✅ Concluída |
+| 8.5 | `qa.py` | ✅ Concluída |
 | 9 | Pipeline completo | ⬜ Pendente |
 | 10 | Validação final | ⬜ Pendente |
-| 11 | Integração Ollama (depois) | ⬜ Pendente |
+| 11 | Integração Ollama | ✅ Concluída |
 | 12 | App Standalone (Streamlit) | ⬜ Pendente |
 | 13 | Empacotamento e Distribuição | ⬜ Pendente |
