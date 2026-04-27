@@ -118,11 +118,14 @@ Todas as tools em `tools/` seguem o contrato: **argumentos CLI simples → JSON 
 | `tools/playlist_extractor.py` | Extrai URLs e títulos de playlist/canal (yt-dlp). Gera o batch manifest. |
 | `tools/downloader.py` | Baixa áudio de URL única via yt-dlp → MP3. |
 | `tools/transcriber.py` | Transcreve MP3 com Whisper local → `_raw.txt` + `_timestamp.txt`. |
-| `tools/formatter.py` | Gera MD canônico com frontmatter YAML + extrai tags/resumo via LLM. |
+| `tools/formatter.py` | Gera MD canônico com frontmatter YAML + extrai tags/resumo via LLM usando um loop por item. Suporta texto ou áudio. |
 | `tools/ingestor.py` | Chunking + embeddings (nomic-embed-text) → ChromaDB na collection da persona. |
 | `tools/searcher.py` | Busca RAG em uma collection específica → JSON com chunks ranqueados por score. |
 | `tools/qa.py` | RAG completo: searcher + prompt + LLM → resposta em linguagem natural + sources. |
 | `tools/persona_manager.py` | Criar, listar e deletar personas (pasta, `personas/<nome>.md`, collection). |
+| `tools/batch_manager.py` | Gerencia os manifests em YAML para lidar com o status (`download`, `transcribe`, `format`, `chunk`, `embed`). |
+| `tools/uploader.py` | *(Fase 13)* Upload e parsing de arquivos locais como MP3, PDF e TXT. |
+| `tools/preflight.py` | *(Fase 14)* Confirmação contextual e override de metadados antes de injetar no pipeline. |
 
 ---
 
@@ -133,8 +136,11 @@ workspace/
 ├── tools/                          # Scripts Python do pipeline
 │   ├── intent_parser.py
 │   ├── persona_manager.py
+│   ├── batch_manager.py
 │   ├── playlist_extractor.py
 │   ├── downloader.py
+│   ├── uploader.py                 # (Fase 13 - Em breve)
+│   ├── preflight.py                # (Fase 14 - Em breve)
 │   ├── transcriber.py
 │   ├── formatter.py
 │   ├── ingestor.py
