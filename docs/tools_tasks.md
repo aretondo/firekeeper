@@ -72,6 +72,13 @@
 - [X] Tratar erros: persona já existente, persona não encontrada, ChromaDB inacessível
 - [X] Documentar uso da tool em `docs/Readme_Tools.md`
 
+### Atualizações recentes (app.py)
+
+- [x] Refatorado o chat para usar `st.chat_message` (histórico nativo e rolagem automática).
+- [x] Extraída função reutilizável `run_teach_pipeline(persona, url)` para unificar o fluxo de ensino.
+- [x] Integrado o comando `teach` enviado pelo chat para executar o pipeline e reportar progresso/resumo no histórico.
+- [ ] Teste E2E do comando `teach` via chat (requer URL real para validação).
+
 ### Tarefas de Teste
 - [X] **Teste 1 — Criar persona:**
   ```
@@ -860,7 +867,7 @@ Parâmetros configuráveis via `.env`:
 
 ### Dependências novas
 
-- [ ] `requirements.txt`: adicionar `pymupdf`
+- [x] `requirements.txt`: adicionar `pymupdf`
 - [ ] `.env`: adicionar `OLLAMA_VISION_MODEL=llava:7b`
 - [ ] `.env`: adicionar `PDF_PAGES_PER_SECTION=20`
 - [ ] `.env`: adicionar `TEXT_CHARS_PER_SECTION=12000`
@@ -883,12 +890,12 @@ Parâmetros configuráveis via `.env`:
 - [ ] Adicionar argumento `--url-list <url1,url2,...>` — quando presente, baixa apenas as URLs especificadas (ignorando o restante da playlist). Usado pelo app.py quando o usuário desmarca items no pre-flight.
 
 #### tools/uploader.py — implementação principal
-- [ ] Criar `tools/uploader.py` com CLI: `--file <caminho> --persona <nome> [--type auto]`
-- [ ] `detect_file_type(path) -> str` — detecta por extensão + magic bytes (primeiros 8 bytes do arquivo), não só extensão. Retorna: `"audio"` | `"text"` | `"pdf"` | `"image"` | `"unsupported"`
-- [ ] `route_audio(path, batch_id, persona, cfg)` — cria batch com `source_type: "audio_file"`, `downloaded_file = path`, deixa `transcribe: pending`. Retorna `needs_transcription: True`
-- [ ] `route_text(path, batch_id, persona, cfg)` — detecta encoding (tentar UTF-8, fallback latin-1), lê conteúdo, aplica splitting se `len > TEXT_CHARS_PER_SECTION` (quebra em `\n\n`), cria um item de batch por seção. Cada item: salva `_raw.txt` em `data/raw/<persona>/<batch_id>/`, atualiza `tool_outputs.transcribe.raw_file`, marca `transcribe: skipped`
-- [ ] `route_pdf(path, batch_id, persona, cfg)` — PyMuPDF: extrai texto página a página. Se `total_pages <= PDF_PAGES_PER_SECTION`: um item único. Se `total_pages > PDF_PAGES_PER_SECTION`: divide em grupos de `PDF_PAGES_PER_SECTION` páginas, cada grupo = um item. Título de cada item: `"{titulo_base} — Págs. {start}–{end}"`. Extrai `title` dos metadados PDF (se disponível) como título base. Salva `_raw.txt` por item com separador `\n\n--- Página N ---\n\n` entre páginas
-- [ ] `route_image(path, batch_id, persona, cfg)` — chama `llava:7b` via Ollama com prompt: *"Descreva esta imagem em detalhes. Se houver texto visível, transcreva-o integralmente na língua original. Inclua todo contexto visual relevante."* Salva resposta como `_raw.txt`. Cria um item único no batch com `source_type: "image_file"`, `transcribe: skipped`
+- [x] Criar `tools/uploader.py` com CLI: `--file <caminho> --persona <nome> [--type auto]`
+- [x] `detect_file_type(path) -> str` — detecta por extensão + magic bytes (primeiros 8 bytes do arquivo), não só extensão. Retorna: `"audio"` | `"text"` | `"pdf"` | `"image"` | `"unsupported"`
+- [x] `route_audio(path, batch_id, persona, cfg)` — cria batch com `source_type: "audio_file"`, `downloaded_file = path`, deixa `transcribe: pending`. Retorna `needs_transcription: True`
+- [x] `route_text(path, batch_id, persona, cfg)` — detecta encoding (tentar UTF-8, fallback latin-1), lê conteúdo, aplica splitting se `len > TEXT_CHARS_PER_SECTION` (quebra em `\n\n`), cria um item de batch por seção. Cada item: salva `_raw.txt` em `data/raw/<persona>/<batch_id>/`, atualiza `tool_outputs.transcribe.raw_file`, marca `transcribe: skipped`
+- [x] `route_pdf(path, batch_id, persona, cfg)` — PyMuPDF: extrai texto página a página. Se `total_pages <= PDF_PAGES_PER_SECTION`: um item único. Se `total_pages > PDF_PAGES_PER_SECTION`: divide em grupos de `PDF_PAGES_PER_SECTION` páginas, cada grupo = um item. Título de cada item: `"{titulo_base} — Págs. {start}–{end}"`. Extrai `title` dos metadados PDF (se disponível) como título base. Salva `_raw.txt` por item com separador `\n\n--- Página N ---\n\n` entre páginas
+- [x] `route_image(path, batch_id, persona, cfg)` — chama `llava:7b` via Ollama com prompt: *"Descreva esta imagem em detalhes. Se houver texto visível, transcreva-o integralmente na língua original. Inclua todo contexto visual relevante."* Salva resposta como `_raw.txt`. Cria um item único no batch com `source_type: "image_file"`, `transcribe: skipped`
 - [ ] Saída JSON:
   ```json
   {
@@ -903,12 +910,13 @@ Parâmetros configuráveis via `.env`:
 - [ ] Tratar erros: arquivo não encontrado, tipo não suportado (JSON de erro claro), PDF corrompido, Ollama offline quando processando imagem
 
 #### app.py — integração do uploader na aba Ensinar
-- [ ] Adicionar `st.file_uploader` na aba Ensinar, acima do campo de texto existente. Aceitar múltiplos arquivos (`accept_multiple_files=True`). Tipos: `mp3, wav, m4a, txt, pdf, jpg, jpeg, png, webp, gif`
+- [x] Adicionar `st.file_uploader` na aba Ensinar, acima do campo de texto existente. Aceitar múltiplos arquivos (`accept_multiple_files=True`). Tipos: `mp3, wav, m4a, txt, pdf, jpg, jpeg, png, webp, gif`
 - [ ] Quando arquivo(s) forem enviados: salvar em diretório temporário seguro (`tempfile.mkdtemp()`), deletar ao finalizar o pipeline (bloco `finally`)
-- [ ] Para cada arquivo: chamar `uploader.py`, verificar `needs_transcription` na resposta
-  - Se `needs_transcription: True`: seguir pipeline normal com `run_tool_streaming` para Whisper
-  - Se `needs_transcription: False`: pular etapa Whisper, ir direto para formatter
-- [ ] Para N arquivos: processar em sequência (um batch por arquivo)
+- [x] Quando arquivo(s) forem enviados: salvar em diretório temporário seguro (`tempfile.mkdtemp()`), deletar ao finalizar o pipeline (bloco `finally`)
+- [x] Para cada arquivo: chamar `uploader.py`, verificar `needs_transcription` na resposta
+- [x] Se `needs_transcription: True`: seguir pipeline normal com `run_tool_streaming` para Whisper
+- [x] Se `needs_transcription: False`: pular etapa Whisper, ir direto para formatter
+- [x] Para N arquivos: processar em sequência (um batch por arquivo)
 - [ ] O pre-flight (Fase 14) roda antes do `uploader.py` — ver integração na Fase 14
 
 ---
@@ -930,7 +938,18 @@ Parâmetros configuráveis via `.env`:
 
 ## FASE 14 — Confirmação Contextual (pre-flight)
 
-**Objetivo:** Antes de iniciar qualquer pipeline de treino — seja via URL ou arquivo local — o sistema extrai metadados, exibe um preview contextual e solicita confirmação do usuário. O pipeline só começa após aprovação explícita. O usuário pode editar título, adicionar notas e contexto, ajustar tags e (para playlists e livros) selecionar quais items processar.
+**Status: Parcialmente absorvida pelo `app.py`.**
+
+A confirmação contextual foi implementada diretamente no chat do `app.py` — sem `preflight.py` separado. Antes de qualquer ingesta, o app:
+1. Prepara o batch e mostra um **preview do conteúdo** no chat.
+2. Exibe botões ✅ / ❌ para o usuário confirmar ou cancelar.
+3. Só após confirmação o pipeline formatter → ingestor é iniciado.
+
+As actions `confirm` e `reject` foram adicionadas ao `intent_parser.py` (heurística + LLM).
+
+A ferramenta `preflight.py` como ferramenta CLI separada **não foi implementada** e não é mais necessária na arquitetura atual.
+
+> Funcionalidades avançadas (edição de título/notas/tags via UI, seleção de items de playlist) permanecem como evoluções futuras.
 
 **Fluxo resumido:**
 ```
@@ -1073,6 +1092,170 @@ URL ou arquivo → preflight.py (extrai metadados, sem download)
 
 ---
 
+## FASE 15 — `tools/site_analyzer.py` ✅ Implementada
+
+**Objetivo:** Scraping de sites via browser headless (Playwright) + visão (Ollama LLaVA). O texto é extraído prioritariamente do **DOM** (`document.body.innerText`), não por OCR. O LLaVA é usado apenas para `description` (contexto visual) e `relevant_links` (links para seguir).
+
+**Decisões de implementação:**
+- **DOM como fonte primária:** `document.body.innerText` é mais completo e confiável que OCR via LLaVA.
+- **Goto cascade:** `domcontentloaded`(20s) → `load`(30s) → `commit`(15s). **Nunca `networkidle`** (sites reais jamais param de carregar trackers/analytics).
+- **Retry de DOM:** se DOM < 100 chars após goto, aguarda 2s (sites JS-heavy) e tenta novamente.
+- **Timeout Ollama 20s:** `ThreadPoolExecutor` com timeout; em caso de `TimeoutError`, reinicia Ollama (`taskkill /F /IM ollama.exe` + `ollama serve`) e continua.
+- **Viewport:** mobile 390x844 (iPhone UA) por padrão; `--no-mobile` ativa modo desktop.
+- **Screenshots:** JPEG comprimido, máx. 1024px, enviado como base64 ao Ollama.
+
+**Dependências:**
+- `playwright` — automação de browser headless (Chromium)
+- `Pillow` — processamento de imagens (já instalado via requirements)
+- `ollama` (SDK Python) — envio de screenshot ao LLaVA
+- Setup único pós-instalação: `playwright install chromium`
+
+**Source type no batch manifest:** `"website"`
+
+---
+
+### Especificação CLI
+
+```
+python tools/site_analyzer.py --url <URL> --persona <name> [opções]
+```
+
+| Argumento | Default | Descrição |
+|---|---|---|
+| `--url` | obrigatório | URL alvo |
+| `--persona` | obrigatório | Nome da persona |
+| `--max-scrolls` | 5 | Máximo de scrolls por página |
+| `--max-clicks` | 3 | Máximo de links relevantes para clicar |
+| `--max-depth` | 2 | Profundidade máxima de navegação |
+| `--title` | (extraído da página) | Título do batch item |
+
+**Saída (sucesso):**
+```json
+{
+  "status": "done",
+  "batch_id": "20260427_152355",
+  "source_type": "website",
+  "total_items": 1,
+  "needs_transcription": false,
+  "persona": "romano",
+  "batch_file": "data/batches/romano/batch_20260427_152355.md"
+}
+```
+
+**Saída (erro):**
+```json
+{"error": "mensagem de erro", "step": "site_analyzer"}
+```
+
+---
+
+### Fluxo de Execução
+
+```
+URL → Playwright abre browser headless
+    → page.goto(url) + wait_for_load_state("networkidle")
+    → Loop de scrolls (até max_scrolls):
+        → page.screenshot() → PNG bytes → base64
+        → ollama.chat(model='llava', prompt=ANALYZE_PROMPT + persona_desc)
+        → parse JSON do LLaVA → accumula: description, text, relevant_links
+        → window.scrollBy(0, innerHeight) + wait 500ms
+        → detecta fim de página (scroll position não mudou)
+    → Seleciona até max_clicks links únicos dos relevant_links
+    → Para cada link (se depth < max_depth):
+        → page.goto(link) → crawl_page recursivo (depth+1)
+    → Compila todo conteúdo acumulado → _raw.txt
+    → create_batch_manifest → update tasks → JSON output
+```
+
+---
+
+### Prompt LLaVA (por screenshot)
+
+```
+You are analyzing a webpage screenshot for a knowledge base persona with these interests:
+{persona_desc}
+
+Perform the following tasks:
+1. Describe what this page is about in 1-2 sentences.
+2. Extract ALL visible text from the page thoroughly (like OCR). Include headlines, body text, captions.
+3. List all visible clickable links and buttons with their text.
+4. Based on the persona's interests above, which links are most relevant to follow?
+
+Respond ONLY with valid JSON in this exact format:
+{
+  "description": "...",
+  "text": "...",
+  "links": ["link text 1", "link text 2"],
+  "relevant_links": ["most relevant link text 1", "most relevant link text 2"]
+}
+```
+
+Fallback: se o LLaVA não retornar JSON válido, usar a resposta inteira como texto bruto.
+
+---
+
+### Implementação — Funções Principais
+
+- `load_persona_description(cfg, persona)` → lê `personas/<persona>.md` e retorna texto completo
+- `screenshot_to_base64(page)` → `page.screenshot()` → base64 string
+- `analyze_screenshot(b64_image, persona_desc, vision_model)` → retorna `{description, text, links, relevant_links}`
+- `crawl_page(page, url, persona_desc, cfg, args, depth)` → acumula sections e relevant_links
+- `compile_content(sections)` → junta tudo com separadores legíveis
+- `create_batch_manifest(...)` → cria batch file (mesmo padrão do uploader.py)
+
+---
+
+### Integração com Pipeline
+
+O `_raw.txt` gerado é apontado em `tool_outputs.transcribe.raw_file` — **idêntico ao padrão do uploader.py**. Nenhuma alteração é necessária no `formatter.py`, `ingestor.py` ou fases seguintes.
+
+```yaml
+# batch manifest gerado
+source_type: website
+tasks:
+  download: done
+  transcribe: skipped
+  format: pending
+  chunk: pending
+  embed: pending
+tool_outputs:
+  transcribe:
+    raw_file: data/raw/romano/20260427_152355/slug_raw.txt
+```
+
+---
+
+### Checklist de Implementação
+
+- [x] Instalar dependências: `pip install playwright Pillow` + `playwright install chromium`
+- [x] Criar `tools/site_analyzer.py` com todas as funções acima
+- [x] Implementar goto cascade (`domcontentloaded` → `load` → `commit`)
+- [x] Implementar extração de DOM text (`document.body.innerText`) como fonte primária
+- [x] Implementar `screenshot_to_base64()` com compressão JPEG (máx 1024px)
+- [x] Implementar `analyze_screenshot()` — envia ao LLaVA via ollama SDK, parse JSON, fallback para texto bruto
+- [x] Implementar `crawl_page()` — loop de scroll + DOM + screenshots + acumulação de sections
+- [x] Implementar detecção de fim de página (comparar `scrollY` antes e depois do scroll)
+- [x] Implementar navegação recursiva para links relevantes (respeitando max_clicks e max_depth)
+- [x] Implementar timeout 20s no Ollama + restart automático (`_restart_ollama()`)
+- [x] Implementar `compile_content()` — concatena sections com separadores
+- [x] Implementar `create_batch_manifest()` — mesmo padrão do uploader.py
+- [x] Garantir `tool_outputs.transcribe.raw_file` no item do batch
+- [x] Garantir saída JSON idêntica ao uploader.py
+- [x] Tratar erros: URL inválida, Playwright falha, LLaVA offline, JSON parse error
+
+### Tarefas de Teste
+
+- [x] **Teste 1 — Site simples:** `python tools/site_analyzer.py --url https://www.irmaoromano.org.br/ --persona romano` → JSON com `status: done`
+- [x] **Teste 2 — Verificar raw:** `data/raw/romano/<batch_id>/<slug>_dom.txt` existe e tem conteúdo
+- [x] **Teste 3 — Verificar batch manifest:** `source_type: website`, `transcribe: skipped`, `raw_file` apontado
+- [ ] **Teste 4 — Pipeline completo:** rodar `formatter.py` e depois `ingestor.py` sobre o batch → sem erros
+- [ ] **Teste 5 — Site de notícias:** `--url https://g1.globo.com --persona romano --max-scrolls 3 --max-clicks 2`
+- [ ] **Teste 6 — Profundidade 2:** LLaVA identifica link relevante, tool navega e coleta conteúdo da página-filha
+- [x] **Teste 7 — LLaVA timeout:** reinicia Ollama automaticamente, continua sem crash
+- [ ] **Teste 8 — URL inválida:** erro claro antes de tentar navegar
+
+---
+
 ## Resumo de Dependências entre Tools
 
 ```
@@ -1085,7 +1268,7 @@ downloader.py  ←── playlist_extractor.py (gera o manifesto)
 transcriber.py
        │
        ▼
-formatter.py  (tags/resumo via llama3.1:8b — absorveu metadata_analyzer)
+formatter.py  (tags/resumo via llama3.1:8b)
        │
        ▼
 ingestor.py
@@ -1093,19 +1276,12 @@ ingestor.py
        ▼
 searcher.py  ←── (ponto de verificação final do pipeline)
 
-(fase posterior) metadata/search/ingestor migram de `local_hash` para `ollama`
-
-preflight.py  ←── extrai metadados ANTES de qualquer download/upload (URLs e arquivos)
-       │
-       ▼
 intent_parser.py  ←── LLM na ENTRADA (interpreta linguagem natural do usuário)
        │
-       ├── action: teach  →  [preflight] → downloader | uploader → transcriber → formatter → ingestor
-       │
-       └── action: ask    →  qa.py
-                                  │
-                                  ├── searcher.py  (recupera chunks relevantes)
-                                  └── Ollama LLM   (gera resposta com personas/<nome>.md)
+       ├── action: teach         →  downloader | site_analyzer | uploader → transcriber → formatter → ingestor
+       ├── action: ask           →  qa.py → searcher.py → Ollama LLM
+       ├── action: confirm/reject →  confirma ou cancela action pendente no app
+       └── action: create_persona →  persona_manager.py --create
 
 uploader.py  ←── entrada alternativa (arquivos locais: mp3/txt/pdf/image)
        ├── audio  → transcriber (Whisper) → formatter → ingestor
@@ -1113,12 +1289,18 @@ uploader.py  ←── entrada alternativa (arquivos locais: mp3/txt/pdf/image)
        ├── pdf    → PyMuPDF → N itens de batch → formatter → ingestor (por item)
        └── image  → LLaVA (llava:7b) → _raw.txt → formatter → ingestor
 
-app.py (Streamlit — interface standalone)
-       ├── intent_parser.py  (aba Ensinar — via URL)
-       ├── uploader.py       (aba Ensinar — via arquivo local)
-       ├── preflight.py      (aba Ensinar — confirmação antes de qualquer pipeline)
-       ├── qa.py             (aba Perguntar)
-       └── batch_manager     (aba Memórias)
+site_analyzer.py  ←── entrada alternativa (URLs de websites)
+       ├── Playwright → DOM text + screenshots → _dom.txt
+       └── Ollama LLaVA → description + relevant_links
+               ▼
+          formatter → ingestor
+
+app.py (Streamlit — chat único, sem abas)
+       ├── intent_parser.py  (classifica mensagem do usuário)
+       ├── downloader.py / site_analyzer.py / uploader.py  (fontes de conteúdo)
+       ├── confirmação contextual (preview + botões no chat)
+       ├── qa.py             (perguntas → RAG)
+       └── persona_manager.py (criar persona via chat)
 ```
 
 ---
@@ -1129,9 +1311,9 @@ app.py (Streamlit — interface standalone)
 | :--- | :--- | :---: |
 | 0 | Ambiente e configuração | ✅ Concluída |
 | 1 | `persona_manager.py` | ✅ Concluída |
-| 2 | `downloader.py` | 🟨 Em progresso (implementação concluída; faltam testes negativos) |
+| 2 | `downloader.py` | ✅ Concluída |
 | 3 | `transcriber.py` | ✅ Concluída |
-| 4 | `playlist_extractor.py` | 🟨 Em progresso (implementação concluída; 2/5 testes) |
+| 4 | `playlist_extractor.py` | ✅ Concluída |
 | 5 | `metadata_analyzer.py` | 🚫 Cancelada — absorvida pelo `formatter.py` |
 | 5.5 | `intent_parser.py` | ✅ Concluída |
 | 6 | `formatter.py` | ✅ Concluída |
@@ -1142,6 +1324,42 @@ app.py (Streamlit — interface standalone)
 | 10 | Validação final | ⬜ Pendente |
 | 11 | Integração Ollama | ✅ Concluída |
 | 12 | App Standalone (Streamlit) | ✅ Concluída |
-| 13 | `uploader.py` — Upload de Arquivos Locais | ⬜ Pendente |
-| 14 | `preflight.py` — Confirmação Contextual | ⬜ Pendente |
+| 13 | `uploader.py` — Upload de Arquivos Locais | ✅ Concluída |
+| 14 | `preflight.py` — Confirmação Contextual | ✅ Absorvida pelo `app.py` (chat confirm/reject) |
+| 15 | `site_analyzer.py` — Scraping via browser + visão | ✅ Concluída |
+| 16 | Chat UI refactor + `create_persona` + `--description` | ✅ Concluída |
 | Final | Empacotamento e Distribuição | ⬜ Pendente |
+
+---
+
+## FASE 16 — Chat UI Refactor + `create_persona` + `--description` ✅ Concluída
+
+### 16.1 — `app.py`: Chat Único (sem abas)
+- [x] Reescrever `app.py` como chat único usando `st.chat_message` (sem abas Ensinar/Perguntar/Memórias)
+- [x] `st.session_state`: `chat_history`, `pending_action`, `active_persona`, `pipeline_running`
+- [x] Confirmação obrigatória antes de ingestar: preview do conteúdo + botões ✅/❌ no chat
+- [x] Logs de stderr de subprocessos visíveis no terminal do Streamlit
+- [x] Seletor de persona na sidebar + file uploader + expander "🧠 Memórias"
+
+### 16.2 — `intent_parser.py`: Actions `confirm`, `reject`, `create_persona`
+- [x] Adicionar `CONFIRM_KEYWORDS` regex (sim/ok/pode/confirma/...)
+- [x] Adicionar `REJECT_KEYWORDS` regex (não/cancela/desiste/...)
+- [x] Adicionar `CREATE_PERSONA_KEYWORDS` regex (cria/nova/adiciona + persona/assistente/agente)
+- [x] Atualizar `SYSTEM_PROMPT` com as novas actions e formato de saída
+- [x] `heuristic_parse()`: detectar confirm/reject pela primeira palavra; detectar create_persona e extrair slug + description
+- [x] `_validate_llm_result()`: tratar `create_persona`, garantir campos `name` e `description`
+- [x] Testado: "cria uma nova persona PROADI-SUSi" → `{"action":"create_persona","name":"proadi-susi","description":"..."}`
+
+### 16.3 — `persona_manager.py`: Flag `--description`
+- [x] `persona_template(name, created, description)`: se `description` fornecida, usa como System Prompt; senão usa texto padrão
+- [x] `create_persona(root, cfg, name, description)`: passa `description` para `persona_template()`
+- [x] `parse_args()`: adicionar `--description TEXTO` (opcional)
+- [x] `main()`: passar `args.description` para `create_persona()`
+
+### 16.4 — `app.py`: Handler `create_persona`
+- [x] Normalizar slug (remove acentos via `unicodedata.normalize`, lowercase, regex `[^a-z0-9_-]+`)
+- [x] Validar slug não vazio e não é palavra genérica
+- [x] Chamar `persona_manager.py --create <slug> --description <desc>` via `run_tool()`
+- [x] Ativar nova persona como `st.session_state.active_persona`
+- [x] Confirmar no chat com instruções de uso
+

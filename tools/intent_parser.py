@@ -45,6 +45,18 @@ LIST_KEYWORDS = re.compile(
     r"\b(lista|listar|ver|mostrar|mostra|mem[oó]rias|o que (você|vc) sabe|o que foi ensinado|quais mem[oó]rias)\b",
     re.IGNORECASE,
 )
+CONFIRM_KEYWORDS = re.compile(
+    r"^(sim|s|pode|vai|ok|confirma|confirmo|guarda|salva|yes|bora|manda ver)$",
+    re.IGNORECASE,
+)
+REJECT_KEYWORDS = re.compile(
+    r"^(n[aã]o|n|cancela|para|desiste|esquece|ignora|no|deixa)$",
+    re.IGNORECASE,
+)
+CREATE_PERSONA_KEYWORDS = re.compile(
+    r"\b(cria|criar|nova|novo|adiciona|adicione|cadastra|cadastre)\b.{0,30}\b(persona|assistente|agente)\b",
+    re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """Você é um classificador de intenções para um sistema de memória de IA.
 O usuário envia um comando em linguagem natural. Retorne SOMENTE um JSON válido, sem markdown, sem explicações.
@@ -53,16 +65,23 @@ Possíveis ações:
 - "teach": usuário quer salvar conteúdo na memória. Extraia a URL e a persona mencionada.
 - "ask": usuário quer consultar a memória de uma persona. Extraia a pergunta completa e a persona.
 - "list": usuário quer ver o que foi memorizado.
+- "confirm": usuário confirmou uma ação anterior (disse sim, pode, ok, confirma, etc.).
+- "reject": usuário cancelou uma ação anterior (disse não, cancela, desiste, etc.).
+- "create_persona": usuário quer criar uma nova persona/assistente/agente. Extraia o nome e a descrição.
 - "unknown": não foi possível identificar a intenção.
 
 Formato de saída por ação:
-teach:   {"action":"teach",   "persona":"<nome_lowercase_sem_acento>", "url":"<url>", "note":"<nota opcional>"}
-ask:     {"action":"ask",     "persona":"<nome_lowercase_sem_acento>", "question":"<pergunta completa>"}
-list:    {"action":"list",    "persona":"<nome_lowercase_sem_acento ou vazio>"}
-unknown: {"action":"unknown", "raw_message":"<mensagem original>", "suggestion":"<sugestão útil>"}
+teach:          {"action":"teach",          "persona":"<nome>", "url":"<url>", "note":"<nota>"}
+ask:            {"action":"ask",            "persona":"<nome>", "question":"<pergunta>"}
+list:           {"action":"list",           "persona":"<nome ou vazio>"}
+confirm:        {"action":"confirm"}
+reject:         {"action":"reject"}
+create_persona: {"action":"create_persona", "name":"<nome_slug>", "description":"<descrição completa>"}
+unknown:        {"action":"unknown",        "raw_message":"<mensagem>", "suggestion":"<sugestão>"}
 
 Regras:
-- persona deve ser lowercase, sem acentos, sem espaços (ex: romano, joao_silva). Se não mencionada, use "".
+- Para create_persona: "name" deve ser lowercase, sem acentos, sem espaços (use _ ou -). Extraia a descrição/função da persona diretamente da mensagem do usuário.
+- persona (em teach/ask/list) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
 - Se a ação for "teach" mas não houver URL na mensagem, retorne "unknown".
 - Retorne APENAS o JSON. Nenhum outro texto."""
 
@@ -118,6 +137,25 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
     url = url_match.group(0) if url_match else None
     persona = persona_hint or _detect_persona_heuristic(message, known_personas)
 
+    # Single-word confirm / reject (most reliable heuristic)
+    first_word = message.strip().split()[0] if message.strip() else ""
+    if CONFIRM_KEYWORDS.match(first_word):
+        return {"action": "confirm", "source": "heuristic"}
+    if REJECT_KEYWORDS.match(first_word):
+        return {"action": "reject", "source": "heuristic"}
+
+    # Create persona
+    if CREATE_PERSONA_KEYWORDS.search(message):
+        # Best-effort slug extraction: look for quoted name or last quoted/word sequence
+        name_match = re.search(r'["\u2018\u2019\u201c\u201d«»]([^"\u2018\u2019\u201c\u201d«»]+)["\u2018\u2019\u201c\u201d«»]', message)
+        raw_name = name_match.group(1) if name_match else ""
+        if not raw_name:
+            # Fallback: grab token right after "persona" keyword
+            m2 = re.search(r'\b(?:persona|assistente|agente)\s+["\u201c]?([\w\-]+)["\u201d]?', message, re.IGNORECASE)
+            raw_name = m2.group(1) if m2 else ""
+        slug = re.sub(r"[^a-z0-9_-]", "_", raw_name.lower().strip()) if raw_name else ""
+        return {"action": "create_persona", "name": slug, "description": message.strip(), "source": "heuristic"}
+
     # URL present + teach keyword → teach
     if url and TEACH_KEYWORDS.search(message):
         return {"action": "teach", "persona": persona, "url": url, "note": "", "source": "heuristic"}
@@ -143,6 +181,14 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
 def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]:
     """Ensure required fields exist for each action after LLM response."""
     action = result.get("action", "unknown")
+
+    if action in {"confirm", "reject"}:
+        return {"action": action, "source": "llm"}
+
+    if action == "create_persona":
+        result.setdefault("name", "")
+        result.setdefault("description", "")
+        return result
 
     if action == "teach":
         if not result.get("url"):

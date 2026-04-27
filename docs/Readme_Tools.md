@@ -29,8 +29,13 @@ Ambiente padrao do projeto: `.venv`
 powershell
 python tools/persona_manager.py --create romano
 
+Com system prompt customizado:
+
+powershell
+python tools/persona_manager.py --create proadi-susi --description "Você é PROADI-SUSi, assistente de Relações Públicas do PROADI-SUS Banco de Imagens."
+
 O que acontece:
-- Cria o arquivo personas/romano.md
+- Cria o arquivo personas/romano.md (com system prompt padrão ou o fornecido via --description)
 - Cria as pastas data/raw/romano, data/markdown/romano e data/batches/romano
 - Cria ou garante a collection romano no ChromaDB (data/index)
 - Retorna JSON de sucesso
@@ -68,7 +73,7 @@ Importante:
 powershell
 python tools/persona_manager.py --create romano
 
-## Como usar a interface Streamlit
+### 2) Interface Streamlit — Chat Único
 
 ### 1) Iniciar o app
 No terminal dentro da raiz do projeto:
@@ -81,13 +86,21 @@ ou:
 powershell
 .\.venv\Scripts\streamlit.exe run app.py
 
-### 2) Abas disponíveis
-- **Ensinar** — indique um comando em linguagem natural e execute o pipeline completo.
-- **Perguntar** — selecione a persona e faça uma pergunta com base na memória indexada.
-- **Memórias** — consulte batches, status de tarefas e visualize documentos gerados.
+### 2) Interface
+O app usa um **chat único** — sem abas. Basta digitar na caixa de mensagem:
 
-### 3) Dica rápida
-Se você apagou `data/index/` ou refez o índice, o app pode recriar a collection da persona automaticamente na próxima ingestão.
+- **Ensinar URL:** `"Guarda https://... na memória do Romano"`
+- **Ensinar arquivo:** suba o arquivo na sidebar e confirme no chat.
+- **Perguntar:** `"O que o Romano sabe sobre caridade?"`
+- **Criar persona:** `"Cria uma nova persona chamada proadi-susi"`
+- **Ver memórias:** `"Lista o que o Romano tem na memória"`
+
+O app pede **confirmação** antes de ingestar qualquer conteúdo (mostra preview do texto).
+
+### 3) Sidebar
+- **Persona ativa** — dropdown para selecionar a persona em uso.
+- **Upload de arquivo** — MP3, WAV, TXT, PDF, imagens.
+- **Memórias** — expander com batches indexados e contagem de documentos.
 
 ## Como pedir para o Copilot executar uma tool
 
@@ -414,20 +427,116 @@ Resultado:
 
 ## Ordem de execução do pipeline completo
 
+### Pipeline áudio/vídeo
 ```
-1. persona_manager.py --create <nome>       # criar persona
-2. downloader.py --url <url> --persona <n>  # baixar áudio + criar batch
-3. transcriber.py --input <mp3> --persona <n>  # transcrever com Whisper
-4. formatter.py --batch-id <id> --persona <n>  # gerar .md + extrair metadados via LLM
-5. ingestor.py --file <md> --collection <n>    # chunking + embeddings + ChromaDB
-6. searcher.py --query "<q>" --collection <n>  # validar busca semântica
-7. qa.py --persona <n> --question "<q>"        # resposta RAG via LLM
+1. persona_manager.py --create <nome>           # criar persona
+2. downloader.py --url <url> --persona <n>      # baixar áudio + criar batch
+3. transcriber.py --input <mp3> --persona <n>   # transcrever com Whisper
+4. formatter.py --batch-id <id> --persona <n>   # gerar .md + extrair metadados via LLM
+5. ingestor.py --file <md> --collection <n>     # chunking + embeddings + ChromaDB
+6. searcher.py --query "<q>" --collection <n>   # validar busca semântica
+7. qa.py --persona <n> --question "<q>"         # resposta RAG via LLM
+```
+
+### Pipeline website
+```
+1. site_analyzer.py --url <url> --persona <n> --max-scrolls 5 --max-depth 1
+2. formatter.py --batch-id <id> --persona <n>
+3. ingestor.py --file <md> --collection <n>
+```
+
+### Pipeline arquivo local
+```
+1. uploader.py --file <arquivo> --persona <n>   # MP3, PDF, TXT, imagem
+2. [transcriber.py ...]                          # apenas se audio
+3. formatter.py --batch-id <id> --persona <n>
+4. ingestor.py --file <md> --collection <n>
 ```
 
 ### Para perguntas em linguagem natural (via app):
 
 ```
 intent_parser.py --message "<texto>"  # detecta ação
-  ├─ action: teach → downloader → transcriber → formatter → ingestor
-  └─ action: ask   → qa.py
+  ├─ action: teach         → downloader ou site_analyzer → transcriber → formatter → ingestor
+  ├─ action: ask           → qa.py
+  ├─ action: create_persona → persona_manager.py --create
+  └─ action: confirm/reject → confirma ou cancela action pendente
 ```
+
+## tools/site_analyzer.py
+- Status: ✅ implementada
+- Objetivo: extrair conteúdo de websites via browser headless (Playwright) + visão (Ollama)
+- Entradas principais: --url, --persona, --max-scrolls, --max-clicks, --max-depth, --mobile/--no-mobile
+- Saída esperada: JSON com batch_id, pages_visited, content_chars
+- Depends: Playwright (Chromium), Ollama vision (`OLLAMA_VISION_MODEL`), Pillow
+
+### Como usar site_analyzer.py
+
+**1) Analisar site com configuração padrão (mobile, profundidade 0):**
+
+powershell
+python tools/site_analyzer.py --url "https://www.exemplo.com.br" --persona romano
+
+Resultado:
+- Abre o site em viewport mobile 390x844 (iPhone)
+- Captura screenshots a cada scroll
+- Envia screenshots para Ollama vision (describi da cena + links relevantes)
+- Extrai texto completo do DOM (JavaScript-rendered)
+- Cria batch em `data/batches/romano/batch_<id>.md`
+- Retorna JSON com batch_id
+
+**2) Seguir links (crawl multi-página):**
+
+powershell
+python tools/site_analyzer.py --url "https://www.exemplo.com.br" --persona romano --max-depth 2 --max-clicks 5
+
+Resultado: visita até 5 links por página, até 2 níveis de profundidade
+
+**3) Modo desktop:**
+
+powershell
+python tools/site_analyzer.py --url "https://..." --persona romano --no-mobile
+
+**Comportamentos resilientes:**
+- Goto cascade: `domcontentloaded`(20s) → `load`(30s) → `commit`(15s) — nunca usa `networkidle`
+- Se DOM < 100 chars, aguarda 2s e tenta novamente (sites JS-heavy)
+- Timeout 20s no Ollama vision → restart automático do processo Ollama (`taskkill` + `ollama serve`)
+- LLaVA retorna apenas `description` e `relevant_links` (sem OCR)
+- Texto principal vem do DOM (`document.body.innerText`), não da visão
+
+## tools/uploader.py
+- Status: ✅ implementada
+- Objetivo: receber arquivo local e criar batch manifest com itens prontos para o pipeline
+- Entradas principais: --file, --persona, --type (auto|audio|text|pdf|image)
+- Saída esperada: JSON com batch_id, source_type, total_items, needs_transcription
+- Depends: PyMuPDF (PDF), Ollama vision (imagem), python-dotenv
+
+### Como usar uploader.py
+
+**1) Upload de MP3:**
+
+powershell
+python tools/uploader.py --file "caminho/para/audio.mp3" --persona romano
+
+Resultado: cria 1 item no batch com `transcribe: pending`; em seguida rodar transcriber.py
+
+**2) Upload de PDF:**
+
+powershell
+python tools/uploader.py --file "relatorio.pdf" --persona romano
+
+Resultado: extrai texto por faixa de páginas, cria múltiplos itens no batch (1 por seção)
+
+**3) Upload de TXT grande:**
+
+powershell
+python tools/uploader.py --file "artigo.txt" --persona romano --chars-per-section 5000
+
+Resultado: divide em seções de 5000 chars, cada uma vira 1 item no batch
+
+**4) Upload de imagem:**
+
+powershell
+python tools/uploader.py --file "foto.jpg" --persona romano
+
+Resultado: Ollama vision descreve a imagem; descrição vira o conteúdo do item no batch

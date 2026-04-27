@@ -83,7 +83,12 @@ def get_chroma_client(chromadb_path: Path):
         emit_error(f"Nao foi possivel inicializar ChromaDB: {exc}")
 
 
-def persona_template(name: str, created: str) -> str:
+def persona_template(name: str, created: str, description: str = "") -> str:
+    desc_block = description.strip() if description.strip() else (
+        f"Voce e {name}, uma persona treinavel deste workspace. Voce responde apenas\n"
+        "com base no conteudo ensinado e recuperado por RAG. Se nao houver base\n"
+        "suficiente para responder, diga claramente que ainda nao foi ensinado."
+    )
     return f"""---
 name: {name}
 collection: {name}
@@ -93,9 +98,7 @@ tags_domain: []
 
 ## System Prompt
 
-Voce e {name}, uma persona treinavel deste workspace. Voce responde apenas
-com base no conteudo ensinado e recuperado por RAG. Se nao houver base
-suficiente para responder, diga claramente que ainda nao foi ensinado.
+{desc_block}
 
 ## Instrucao de Ferramenta
 
@@ -105,7 +108,7 @@ Baseie sua resposta somente nos chunks retornados.
 """
 
 
-def create_persona(root: Path, cfg: AppConfig, name: str) -> None:
+def create_persona(root: Path, cfg: AppConfig, name: str, description: str = "") -> None:
     persona_file = cfg.personas_dir / f"{name}.md"
     raw_dir = cfg.data_dir / "raw" / name
     markdown_dir = cfg.data_dir / "markdown" / name
@@ -124,7 +127,7 @@ def create_persona(root: Path, cfg: AppConfig, name: str) -> None:
     batches_dir.mkdir(parents=True, exist_ok=True)
 
     created = datetime.now().strftime("%Y-%m-%d")
-    persona_file.write_text(persona_template(name=name, created=created), encoding="utf-8")
+    persona_file.write_text(persona_template(name=name, created=created, description=description), encoding="utf-8")
 
     try:
         client.get_or_create_collection(name=name)
@@ -233,6 +236,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Confirmacao explicita para operacoes destrutivas (ex: --delete)",
     )
+    parser.add_argument(
+        "--description",
+        metavar="TEXTO",
+        default="",
+        help="Descricao / system prompt da persona (usado em --create)",
+    )
     return parser.parse_args()
 
 
@@ -242,7 +251,7 @@ def main() -> None:
     cfg = load_config(root)
 
     if args.create:
-        create_persona(root, cfg, validate_name(args.create))
+        create_persona(root, cfg, validate_name(args.create), description=args.description)
     if args.list:
         list_personas(root, cfg)
     if args.delete:

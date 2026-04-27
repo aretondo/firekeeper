@@ -1,10 +1,9 @@
-"""
-app.py — Firekeeper: Interface Streamlit.
+﻿"""
+app.py — Firekeeper: Interface chat tipo WhatsApp.
 
-Abas:
-- 📚 Ensinar   → pipeline completo (download → transcribe → format → ingest)
-- 💬 Perguntar → RAG via qa.py
-- 🧠 Memórias  → lista de batches e doc counts por persona
+Toda a interação acontece via chat natural.
+O intent_parser classifica a intenção e o app pede confirmação
+antes de executar ações irreversíveis (format → chunk → embed).
 
 Execução:
     streamlit run app.py
@@ -13,8 +12,11 @@ Execução:
 
 import json
 import queue
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -26,14 +28,14 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parent
 TOOLS_DIR = ROOT / "tools"
+DATA_DIR = ROOT / "data"
 
-# Adiciona tools/ ao path para importações diretas
 sys.path.insert(0, str(TOOLS_DIR))
 
 from app_themes import THEMES, DEFAULT_THEME, apply_theme  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Configuração de página (DEVE ser o primeiro comando Streamlit)
+# Configuração de página
 # ---------------------------------------------------------------------------
 
 st.set_page_config(
@@ -47,13 +49,372 @@ st.set_page_config(
 # Estado de sessão
 # ---------------------------------------------------------------------------
 
-if "theme" not in st.session_state:
-    st.session_state.theme = DEFAULT_THEME
-if "pipeline_running" not in st.session_state:
-    st.session_state.pipeline_running = False
+_DEFAULTS: dict = {
+    "theme": DEFAULT_THEME,
+    "chat_history": [],
+    "pending_action": None,
+    "active_persona": "",
+    "pipeline_running": False,
+}
+for _k, _v in _DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
 
-# Injeta CSS do tema atual (executado em todo re-render)
 apply_theme(st.session_state.theme)
+
+# ---------------------------------------------------------------------------
+# Utilitários de execução
+# ---------------------------------------------------------------------------
+
+
+def run_tool(*args: str, timeout: int = 300) -> dict:
+    cmd = [sys.executable] + [str(a) for a in args]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, cwd=str(ROOT),
+        )
+        # Echo subprocess stderr to our own terminal (useful during development)
+        if proc.stderr.strip():
+            print(proc.stderr, file=sys.stderr, flush=True)
+        stdout = proc.stdout.strip()
+        if not stdout:
+            return {"error": f"Sem saída. stderr: {proc.stderr.strip()[:300]}", "step": "app"}
+        start = stdout.find("{")
+        if start < 0:
+            return {"error": f"Nenhum JSON: {stdout[:200]}", "step": "app"}
+        return json.loads(stdout[start:])
+    except subprocess.TimeoutExpired:
+        return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
+    except json.JSONDecodeError as exc:
+        return {"error": f"JSON inválido: {exc}", "step": "app"}
+    except Exception as exc:
+        return {"error": str(exc), "step": "app"}
+
+
+def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> dict:
+    import re as _re
+    import time
+
+    cmd = [sys.executable] + [str(a) for a in args]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, cwd=str(ROOT),
+        )
+    except Exception as exc:
+        return {"error": str(exc), "step": "app"}
+
+    stderr_q: queue.Queue[str] = queue.Queue()
+    stdout_buf: list[str] = []
+    stdout_done = threading.Event()
+
+    def _read_stderr() -> None:
+        buf = ""
+        try:
+            for chunk in iter(lambda: proc.stderr.read(256), ""):
+                buf += chunk
+                parts = _re.split(r"[\r\n]", buf)
+                buf = parts[-1]
+                for line in parts[:-1]:
+                    if line.strip():
+                        stderr_q.put(line)
+                        # Echo to parent terminal so logs appear in the Streamlit console
+                        print(line, file=sys.stderr, flush=True)
+            if buf.strip():
+                stderr_q.put(buf)
+                print(buf, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _read_stdout() -> None:
+        try:
+            data = proc.stdout.read()
+            stdout_buf.append(data)
+        except Exception:
+            pass
+        finally:
+            stdout_done.set()
+
+    threading.Thread(target=_read_stderr, daemon=True).start()
+    threading.Thread(target=_read_stdout, daemon=True).start()
+
+    start = time.time()
+    while proc.poll() is None:
+        if time.time() - start > timeout:
+            proc.kill()
+            stdout_done.wait(timeout=3)
+            return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
+        last_line = None
+        try:
+            while True:
+                last_line = stderr_q.get_nowait()
+        except queue.Empty:
+            pass
+        if last_line:
+            clean = last_line.strip()
+            if "%" in clean and "|" in clean:
+                pct_part = clean.split("%")[0].strip()
+                try:
+                    pct = int(float(pct_part))
+                    elapsed = int(time.time() - start)
+                    progress_placeholder.caption(f"⏳ {pct}% concluído ({elapsed}s)")
+                except ValueError:
+                    progress_placeholder.caption(f"⏳ {clean}")
+            elif clean:
+                progress_placeholder.caption(f"⏳ {clean}")
+        time.sleep(0.3)
+
+    stdout_done.wait(timeout=15)
+    stdout_data = "".join(stdout_buf).strip()
+    if not stdout_data:
+        return {"error": "Sem saída da ferramenta.", "step": "app"}
+    start_brace = stdout_data.find("{")
+    if start_brace < 0:
+        return {"error": f"Nenhum JSON: {stdout_data[:200]}", "step": "app"}
+    try:
+        return json.loads(stdout_data[start_brace:])
+    except json.JSONDecodeError as exc:
+        return {"error": f"JSON inválido: {exc}", "step": "app"}
+
+
+def is_error(result: dict) -> bool:
+    return "error" in result
+
+
+def get_personas() -> list[dict]:
+    result = run_tool(str(TOOLS_DIR / "persona_manager.py"), "--list", timeout=30)
+    return result.get("personas", [])
+
+
+# ---------------------------------------------------------------------------
+# Helpers de batch e pipeline
+# ---------------------------------------------------------------------------
+
+
+def load_batch_preview(batch_id: str, persona: str, max_chars: int = 500) -> str:
+    raw_dir = DATA_DIR / "raw" / persona / batch_id
+    if not raw_dir.exists():
+        return "(sem preview disponível)"
+    for pattern in ["*_dom.txt", "*_raw.txt", "*_ocr.txt"]:
+        for candidate in sorted(raw_dir.glob(pattern)):
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore").strip()
+                if text:
+                    return text[:max_chars] + ("…" if len(text) > max_chars else "")
+            except Exception:
+                continue
+    return "(sem preview disponível)"
+
+
+def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
+    try:
+        from tools.batch_manager import AppConfig as BMConfig, load_batch
+        batch = load_batch(batch_id, persona, BMConfig())
+    except Exception as exc:
+        return {"error": f"Falha ao carregar batch '{batch_id}': {exc}", "step": "app"}
+
+    items = batch.get("items", [])
+    if not items:
+        return {"error": "Batch sem itens.", "step": "app"}
+
+    for item in items:
+        transcribe_state = item.get("tasks", {}).get("transcribe", "pending")
+        if transcribe_state in {"done", "skipped"}:
+            continue
+        audio_path = item.get("downloaded_file") or item.get("file", "")
+        if not audio_path:
+            continue
+        pipeline_status.update(label=f"🎙️ Transcrevendo `{item.get('title', batch_id)}`...")
+        wp = st.empty()
+        tr = run_tool_streaming(
+            wp,
+            str(TOOLS_DIR / "transcriber.py"),
+            "--input", str(Path(audio_path) if Path(audio_path).is_absolute() else ROOT / audio_path),
+            "--persona", persona,
+            timeout=600,
+        )
+        wp.empty()
+        if is_error(tr):
+            st.warning(f"⚠️ Transcrição falhou: {tr['error']}")
+
+    pipeline_status.update(label="📝 Formatando e indexando...")
+    total_chunks = 0
+    fmt_ok = 0
+    for idx in range(len(items)):
+        fmt = run_tool(
+            str(TOOLS_DIR / "formatter.py"),
+            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
+            timeout=120,
+        )
+        if is_error(fmt):
+            st.warning(f"⚠️ Formatação falhou (item {idx}): {fmt['error']}")
+            continue
+        md_file = fmt.get("file", "")
+        if not md_file:
+            continue
+        ing = run_tool(
+            str(TOOLS_DIR / "ingestor.py"),
+            "--file", md_file, "--collection", persona,
+            timeout=120,
+        )
+        if is_error(ing):
+            st.warning(f"⚠️ Indexação falhou (item {idx}): {ing['error']}")
+            continue
+        total_chunks += ing.get("chunks_inserted", 0)
+        fmt_ok += 1
+
+    if fmt_ok == 0:
+        return {"error": "Nenhum item foi indexado com sucesso.", "step": "format/index"}
+
+    pipeline_status.update(
+        label=f"✅ {total_chunks} fragmento(s) na memória de {persona}.",
+        state="complete",
+    )
+    return {"chunks_inserted": total_chunks, "batch_id": batch_id, "items_indexed": fmt_ok}
+
+
+def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
+    tasks = item.get("tasks", {})
+    item_index = item.get("index", 0)
+    mp3_path = item.get("downloaded_file", "")
+    title = item.get("title", batch_id)
+
+    with st.status(f"Retomando — {title}", expanded=True) as status:
+        if tasks.get("transcribe") not in {"done", "skipped"}:
+            if not mp3_path:
+                status.update(label="❌ Arquivo de áudio não encontrado.", state="error")
+                return
+            status.update(label="🎙️ Transcrevendo...")
+            wp = st.empty()
+            tr = run_tool_streaming(
+                wp, str(TOOLS_DIR / "transcriber.py"),
+                "--input", mp3_path, "--persona", persona, timeout=600,
+            )
+            wp.empty()
+            if is_error(tr):
+                status.update(label="❌ Falha na transcrição.", state="error")
+                st.error(tr["error"])
+                return
+
+        status.update(label="📝 Formatando...")
+        fmt = run_tool(
+            str(TOOLS_DIR / "formatter.py"),
+            "--batch-id", batch_id, "--item-index", str(item_index), "--persona", persona,
+            timeout=120,
+        )
+        if is_error(fmt):
+            status.update(label="❌ Falha na formatação.", state="error")
+            st.error(fmt["error"])
+            return
+
+        status.update(label="🧩 Indexando...")
+        ing = run_tool(
+            str(TOOLS_DIR / "ingestor.py"),
+            "--file", fmt.get("file", ""), "--collection", persona,
+            timeout=120,
+        )
+        if is_error(ing):
+            status.update(label="❌ Falha na indexação.", state="error")
+            st.error(ing["error"])
+            return
+
+        status.update(
+            label=f"✅ {ing.get('chunks_inserted', 0)} fragmento(s) indexado(s).",
+            state="complete",
+        )
+
+
+def prepare_url_batch(persona: str, url: str, progress_status) -> dict:
+    audio_domains = {"soundcloud.com", "youtube.com", "youtu.be", "spotify.com", "anchor.fm"}
+    is_audio = any(d in url.lower() for d in audio_domains)
+
+    if is_audio:
+        progress_status.update(label=f"⬇️ Baixando áudio de `{url}`...")
+        result = run_tool(
+            str(TOOLS_DIR / "downloader.py"),
+            "--url", url, "--persona", persona,
+            timeout=180,
+        )
+    else:
+        progress_status.update(label=f"🌐 Analisando site `{url}`...")
+        _prog = st.empty()
+        result = run_tool_streaming(
+            _prog,
+            str(TOOLS_DIR / "site_analyzer.py"),
+            "--url", url, "--persona", persona,
+            "--max-scrolls", "5", "--max-clicks", "3", "--max-depth", "1",
+            timeout=300,
+        )
+        _prog.empty()
+
+    if is_error(result):
+        return result
+
+    batch_id = result.get("batch_id", "")
+    if not batch_id:
+        return {"error": "Ferramenta não retornou batch_id.", "step": "prepare"}
+
+    preview = load_batch_preview(batch_id, persona)
+    return {
+        "type": "teach_url",
+        "batch_id": batch_id,
+        "persona": persona,
+        "source_label": url,
+        "preview": preview,
+        "is_audio": is_audio,
+    }
+
+
+def prepare_upload_batch(persona: str, uploaded_file, progress_status) -> dict:
+    temp_dir = Path(tempfile.mkdtemp(prefix="firekeeper_upload_"))
+    try:
+        temp_path = temp_dir / uploaded_file.name
+        temp_path.write_bytes(uploaded_file.getbuffer())
+        progress_status.update(label=f"📥 Preparando `{uploaded_file.name}`...")
+        result = run_tool(
+            str(TOOLS_DIR / "uploader.py"),
+            "--file", str(temp_path), "--persona", persona,
+            timeout=180,
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    if is_error(result):
+        return result
+
+    batch_id = result.get("batch_id", "")
+    if not batch_id:
+        return {"error": "Uploader não retornou batch_id.", "step": "prepare"}
+
+    preview = load_batch_preview(batch_id, persona)
+    return {
+        "type": "teach_upload",
+        "batch_id": batch_id,
+        "persona": persona,
+        "source_label": uploaded_file.name,
+        "preview": preview,
+        "is_audio": False,
+    }
+
+
+def chat_add(role: str, text: str) -> None:
+    st.session_state.chat_history.append({"role": role, "text": text})
+
+
+def _do_ingest(pending: dict) -> None:
+    persona = pending["persona"]
+    with st.status("Indexando na memória...", expanded=True) as ps:
+        result = process_batch_items(pending["batch_id"], persona, ps)
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha: {result['error']}")
+    else:
+        n = result.get("chunks_inserted", 0)
+        chat_add(
+            "assistant",
+            f"✅ **{n} fragmento(s)** guardado(s) na memória de **{persona}**.\n\n"
+            f"Origem: `{pending['source_label']}`",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Sidebar
@@ -64,9 +425,118 @@ with st.sidebar:
     st.caption("Sistema de memória com IA")
     st.divider()
 
+    personas = get_personas()
+    persona_names = [p["name"] for p in personas]
+
+    if not persona_names:
+        st.warning("Nenhuma persona. Crie com:\n`python tools/persona_manager.py --create <nome>`")
+        st.session_state.active_persona = ""
+    else:
+        prev_persona = st.session_state.active_persona
+        default_idx = persona_names.index(prev_persona) if prev_persona in persona_names else 0
+        selected_persona = st.selectbox(
+            "Persona ativa",
+            options=persona_names,
+            index=default_idx,
+            disabled=st.session_state.pipeline_running,
+        )
+        st.session_state.active_persona = selected_persona
+
+    st.divider()
+
+    st.caption("📎 Enviar arquivo")
+    sidebar_uploads = st.file_uploader(
+        "Arquivos",
+        type=["mp3", "wav", "m4a", "aac", "ogg", "txt", "pdf",
+              "jpg", "jpeg", "png", "webp", "gif"],
+        accept_multiple_files=True,
+        label_visibility="collapsed",
+        key="sidebar_uploader",
+    )
+    if sidebar_uploads:
+        if st.button(
+            "📤 Preparar para confirmação",
+            disabled=st.session_state.pipeline_running or not st.session_state.active_persona,
+        ):
+            persona = st.session_state.active_persona
+            st.session_state.pipeline_running = True
+            for f in sidebar_uploads:
+                chat_add("user", f"📎 Arquivo: `{f.name}`")
+                with st.status(f"Preparando `{f.name}`...", expanded=True) as ps:
+                    result = prepare_upload_batch(persona, f, ps)
+                if is_error(result):
+                    chat_add("assistant", f"❌ Falha ao preparar `{f.name}`: {result['error']}")
+                else:
+                    st.session_state.pending_action = result
+                    snippet = result["preview"][:300].replace("\n", " ")
+                    chat_add(
+                        "assistant",
+                        f"Preparei **{f.name}** para a memória de **{persona}**.\n\n"
+                        f"**Preview:**\n> {snippet}\n\n"
+                        f"Quer guardar na memória? Use os botões ou responda **sim**.",
+                    )
+            st.session_state.pipeline_running = False
+            st.rerun()
+
+    st.divider()
+
+    with st.expander("🧠 Memórias", expanded=False):
+        if not persona_names:
+            st.info("Nenhuma persona.")
+        else:
+            try:
+                from tools.batch_manager import list_batches, load_batch, AppConfig as BMConfig
+                bm_cfg = BMConfig()
+                for p in personas:
+                    pname = p["name"]
+                    doc_count = p.get("doc_count", 0)
+                    st.markdown(f"**{pname}** — {doc_count} fragmentos")
+                    batch_ids = list_batches(pname, bm_cfg)
+                    for bid in batch_ids[-5:]:
+                        try:
+                            batch = load_batch(bid, pname, bm_cfg)
+                            items = batch.get("items", [])
+                            created = batch.get("created", "")[:10]
+                            st.caption(f"  📦 {bid[:16]}… ({len(items)}) {created}")
+                            for item in items:
+                                tasks = item.get("tasks", {})
+                                pending_t = [
+                                    t for t, s in tasks.items()
+                                    if s not in {"done", "skipped"} and t != "download"
+                                ]
+                                if pending_t and tasks.get("download") == "done":
+                                    btn_key = f"resume_{bid}_{item.get('index', 0)}"
+                                    if st.button(f"▶️ Retomar {bid[:10]}…", key=btn_key):
+                                        st.session_state.pipeline_running = True
+                                        resume_pipeline(bid, item, pname)
+                                        st.session_state.pipeline_running = False
+                                        st.rerun()
+                        except Exception:
+                            pass
+                    # Thumbnails de screenshots
+                    raw_base = bm_cfg.raw_data_dir / pname
+                    if raw_base.exists():
+                        for bid in batch_ids[-3:]:
+                            raw_dir = raw_base / bid
+                            if raw_dir.exists():
+                                imgs = sorted([
+                                    f for f in raw_dir.iterdir()
+                                    if f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+                                ])
+                                if imgs:
+                                    with st.expander(f"📷 {bid[:12]}… ({len(imgs)})", expanded=False):
+                                        cols = st.columns(min(len(imgs[:6]), 3))
+                                        for i, img in enumerate(imgs[:6]):
+                                            with cols[i % 3]:
+                                                st.image(str(img), caption=img.name, use_column_width=True)
+                    st.divider()
+            except Exception as exc:
+                st.warning(f"Erro ao carregar memórias: {exc}")
+
+    st.divider()
+
     theme_keys = list(THEMES.keys())
     theme_labels = [THEMES[k]["label"] for k in theme_keys]
-
     selected_label = st.selectbox(
         "Tema",
         options=theme_labels,
@@ -79,656 +549,267 @@ with st.sidebar:
         st.rerun()
 
     if st.session_state.pipeline_running:
-        st.warning("⚙️ Pipeline em execução\nNão troque de tema.")
+        st.warning("⚙️ Pipeline em execução...")
 
-    st.divider()
     st.caption("FASE 12 — v0.1")
 
 # ---------------------------------------------------------------------------
-# Utilitários
+# Área de chat principal
 # ---------------------------------------------------------------------------
 
-def run_tool(*args: str, timeout: int = 300) -> dict:
-    """Executa uma ferramenta Python (em tools/) e retorna o JSON parseado."""
-    cmd = [sys.executable] + [str(a) for a in args]
-    print(f"[run_tool] CMD: {' '.join(cmd)}", file=sys.stderr)
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=str(ROOT),
-        )
-        stdout = proc.stdout.strip()
-        if proc.returncode != 0:
-            print(f"[run_tool] returncode={proc.returncode} stderr={proc.stderr.strip()[:300]}", file=sys.stderr)
-        if not stdout:
-            stderr_hint = proc.stderr.strip()[:300] if proc.stderr else ""
-            return {
-                "error": f"Sem saída da ferramenta. Detalhes: {stderr_hint}",
-                "step": "app",
-            }
-        print(f"[run_tool] stdout[:200]={stdout[:200]}", file=sys.stderr)
-        # Localiza o início do objeto JSON (ignora linhas de progresso do yt-dlp)
-        start = stdout.find("{")
-        if start < 0:
-            return {"error": f"Nenhum JSON encontrado na saída: {stdout[:200]}", "step": "app"}
-        return json.loads(stdout[start:])
-    except subprocess.TimeoutExpired:
-        return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
-    except json.JSONDecodeError as exc:
-        return {"error": f"Resposta inesperada da ferramenta: {exc}", "step": "app"}
-    except Exception as exc:
-        return {"error": str(exc), "step": "app"}
-
-
-def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> dict:
-    """
-    Executa uma ferramenta Python com streaming de stderr em tempo real.
-    Atualiza `progress_placeholder` (st.empty) com cada linha de progresso.
-    Retorna o JSON parseado do stdout.
-
-    Fixes vs versão anterior:
-    - stdout lido em thread concorrente (evita bloqueio por handles herdados no Windows)
-    - stderr lido em chunks com split em \\r e \\n (tqdm usa \\r no Windows sem TTY)
-    - logging de CMD e returncode igual ao run_tool
-    """
-    import re as _re
-    import time
-
-    cmd = [sys.executable] + [str(a) for a in args]
-    print(f"[run_tool_streaming] CMD: {' '.join(cmd)}", file=sys.stderr)
-
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=str(ROOT),
-        )
-    except Exception as exc:
-        return {"error": str(exc), "step": "app"}
-
-    stderr_q: queue.Queue[str] = queue.Queue()
-    stdout_buf: list[str] = []
-    stdout_done = threading.Event()
-
-    def _read_stderr() -> None:
-        # Lê em chunks e divide em \r ou \n — tqdm usa \r no Windows sem TTY
-        buf = ""
-        try:
-            for chunk in iter(lambda: proc.stderr.read(256), ""):
-                buf += chunk
-                parts = _re.split(r"[\r\n]", buf)
-                buf = parts[-1]  # parte incompleta da última linha
-                for line in parts[:-1]:
-                    if line.strip():
-                        stderr_q.put(line)
-            if buf.strip():
-                stderr_q.put(buf)
-        except Exception:
-            pass
-
-    def _read_stdout() -> None:
-        # Lê todo o stdout em background — nunca bloqueia a thread principal
-        try:
-            data = proc.stdout.read()
-            stdout_buf.append(data)
-        except Exception:
-            pass
-        finally:
-            stdout_done.set()
-
-    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
-    stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
-    stderr_thread.start()
-    stdout_thread.start()
-
-    start = time.time()
-
-    while proc.poll() is None:
-        if time.time() - start > timeout:
-            proc.kill()
-            stdout_done.wait(timeout=3)
-            return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
-
-        # Drena a fila e mostra a última linha relevante
-        last_line = None
-        try:
-            while True:
-                last_line = stderr_q.get_nowait()
-        except queue.Empty:
-            pass
-
-        if last_line:
-            # Extrai % do tqdm se presente (ex: " 45%|████  | 45/100 [...]")
-            clean = last_line.strip()
-            if "%" in clean and "|" in clean:
-                pct_part = clean.split("%")[0].strip().lstrip()
-                try:
-                    pct = int(float(pct_part))
-                    elapsed = int(time.time() - start)
-                    progress_placeholder.caption(f"⏳ Transcrevendo… {pct}% concluído ({elapsed}s)")
-                except ValueError:
-                    progress_placeholder.caption(f"⏳ {clean}")
-            elif clean and not clean.startswith("[NbConvertApp]"):
-                progress_placeholder.caption(f"⏳ {clean}")
-
-        time.sleep(0.3)
-
-    # Processo principal saiu. Aguarda a thread de stdout finalizar (até 15s).
-    # O timeout cobre o caso em que subprocessos filhos (ex: workers do PyTorch no
-    # Windows) herdaram o handle do pipe e ainda não fecharam — o que bloquearia
-    # proc.stdout.read() se chamado diretamente na thread principal.
-    stdout_done.wait(timeout=15)
-    stderr_thread.join(timeout=2)
-
-    stdout_data = "".join(stdout_buf).strip()
-    print(
-        f"[run_tool_streaming] returncode={proc.returncode}, stdout[:200]={stdout_data[:200]}",
-        file=sys.stderr,
-    )
-
-    if not stdout_data:
-        return {"error": "Sem saída da ferramenta.", "step": "app"}
-
-    start_brace = stdout_data.find("{")
-    if start_brace < 0:
-        return {"error": f"Nenhum JSON na saída: {stdout_data[:200]}", "step": "app"}
-    try:
-        return json.loads(stdout_data[start_brace:])
-    except json.JSONDecodeError as exc:
-        return {"error": f"Resposta inesperada da ferramenta: {exc}", "step": "app"}
-
-
-def is_error(result: dict) -> bool:
-    return "error" in result
-
-
-def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
-    """Executa as tasks pendentes de um item de batch."""
-    tasks = item.get("tasks", {})
-    item_index = item.get("index", 0)
-    mp3_path = item.get("downloaded_file", "")
-    title = item.get("title", batch_id)
-
-    with st.status(f"Retomando pipeline — {title}", expanded=True) as status:
-
-        # ── Transcrição ───────────────────────────────────────────────────
-        if tasks.get("transcribe") != "done":
-            if not mp3_path:
-                status.update(label="❌ Arquivo MP3 não encontrado no batch.", state="error")
-                st.error("O item não tem `downloaded_file` registrado. Refaça o download.")
-                return
-
-            status.update(label="🎙️ Transcrevendo com Whisper...")
-            st.write(f"🎙️ Transcrevendo `{mp3_path}`...")
-
-            whisper_progress = st.empty()
-            tr = run_tool_streaming(
-                whisper_progress,
-                str(TOOLS_DIR / "transcriber.py"),
-                "--input", mp3_path,
-                "--persona", persona,
-                timeout=600,
-            )
-            whisper_progress.empty()
-
-            if is_error(tr):
-                status.update(label="❌ Falha na transcrição.", state="error")
-                st.error(tr["error"])
-                return
-            st.write("✅ Transcrição concluída.")
-
-        # ── Formatação ────────────────────────────────────────────────────
-        status.update(label="📝 Gerando documento...")
-        st.write("📝 Formatando documento com metadados...")
-
-        fmt = run_tool(
-            str(TOOLS_DIR / "formatter.py"),
-            "--batch-id", batch_id,
-            "--item-index", str(item_index),
-            "--persona", persona,
-            timeout=120,
-        )
-        if is_error(fmt):
-            status.update(label="❌ Falha na formatação.", state="error")
-            st.error(fmt["error"])
-            return
-
-        md_file = fmt.get("file", "")
-        st.write(f"✅ Documento gerado: `{md_file}`")
-
-        # ── Indexação ─────────────────────────────────────────────────────
-        if not md_file:
-            status.update(label="❌ Caminho do .md não retornado.", state="error")
-            st.error("O formatter não retornou o caminho do arquivo .md.")
-            return
-
-        status.update(label="🧩 Indexando na memória...")
-        st.write("🧩 Indexando fragmentos na memória (ChromaDB)...")
-
-        ing = run_tool(
-            str(TOOLS_DIR / "ingestor.py"),
-            "--file", md_file,
-            "--collection", persona,
-            timeout=120,
-        )
-        if is_error(ing):
-            status.update(label="❌ Falha na indexação.", state="error")
-            st.error(ing["error"])
-            return
-
-        chunks = ing.get("chunks_inserted", 0)
-        st.write(f"✅ {chunks} fragmento(s) indexado(s).")
-        status.update(
-            label=f"✅ Pipeline concluído! {chunks} fragmento(s) na memória de {persona}.",
-            state="complete",
-        )
-        st.session_state.pipeline_running = False
-
-
-def get_personas() -> list[dict]:
-    """Retorna lista de personas via persona_manager."""
-    result = run_tool(str(TOOLS_DIR / "persona_manager.py"), "--list", timeout=30)
-    return result.get("personas", [])
-
+for msg in st.session_state.chat_history:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["text"])
 
 # ---------------------------------------------------------------------------
-# Abas principais
+# Card de confirmação pendente
 # ---------------------------------------------------------------------------
 
-tab_ensinar, tab_perguntar, tab_memorias = st.tabs(
-    ["📚 Ensinar", "💬 Perguntar", "🧠 Memórias"]
+if st.session_state.pending_action:
+    pending = st.session_state.pending_action
+    persona_p = pending["persona"]
+    source = pending["source_label"]
+    preview = pending["preview"]
+
+    with st.chat_message("assistant"):
+        st.markdown(
+            f"**Conteúdo obtido de `{source}` para a memória de {persona_p}:**\n\n"
+            f"```\n{preview[:400]}\n```\n\n"
+            f"**Deseja guardar isso na memória?**"
+        )
+        c1, c2, _ = st.columns([1, 1, 5])
+        with c1:
+            if st.button("✅ Sim, guardar", type="primary", key="confirm_yes"):
+                action = st.session_state.pending_action
+                st.session_state.pending_action = None
+                st.session_state.pipeline_running = True
+                chat_add("user", "Sim, guardar.")
+                _do_ingest(action)
+                st.session_state.pipeline_running = False
+                st.rerun()
+        with c2:
+            if st.button("❌ Não", key="confirm_no"):
+                st.session_state.pending_action = None
+                chat_add("user", "Não, descartar.")
+                chat_add(
+                    "assistant",
+                    "Ok, não indexei. O conteúdo bruto permanece em `data/raw/` "
+                    "caso queira recuperar depois.",
+                )
+                st.rerun()
+
+# ---------------------------------------------------------------------------
+# Entrada do usuário
+# ---------------------------------------------------------------------------
+
+user_input = st.chat_input(
+    "Mensagem... (ex: guarda https://... na memória do Romano  |  o que o Romano sabe sobre...?)",
+    disabled=st.session_state.pipeline_running,
 )
 
-# ===========================================================================
-# ABA: ENSINAR
-# ===========================================================================
+if not user_input:
+    st.stop()
 
-with tab_ensinar:
-    st.header("Ensinar")
-    st.caption(
-        "Diga em linguagem natural o que gravar. "
-        "Ex: _\"Guarda esse áudio na memória do Romano: https://...\"_"
-    )
+chat_add("user", user_input)
+active_persona = st.session_state.active_persona
 
-    # --- Upload local de arquivos (Fase 13) ---
-    st.markdown("""
-    <div style='margin-bottom: 0.5em;'></div>
-    """, unsafe_allow_html=True)
-    uploaded_files = st.file_uploader(
-        "Ou envie arquivos locais para treinar a persona (áudio, texto, PDF, imagem)",
-        type=["mp3", "wav", "m4a", "aac", "ogg", "txt", "pdf", "jpg", "jpeg", "png", "webp", "gif"],
-        accept_multiple_files=True,
-        key="uploader_files",
-    )
-    if uploaded_files:
-        st.info("Após o upload, selecione a persona e clique em 'Executar' para processar.")
+# Se há ação pendente, testa confirm/reject primeiro
+if st.session_state.pending_action:
+    lower = user_input.strip().lower()
+    first = lower.split()[0] if lower.split() else ""
 
-    command = st.text_area(
-        "Comando",
-        placeholder="Guarda esse áudio na memória do Romano: https://soundcloud.com/...",
-        height=90,
-        label_visibility="collapsed",
-    )
+    CONFIRM_SET = {"sim", "s", "pode", "vai", "ok", "confirma", "confirmo", "guarda", "salva", "yes", "bora"}
+    REJECT_SET = {"não", "nao", "n", "cancela", "para", "desiste", "esquece", "ignora", "no", "deixa"}
 
-    run_btn = st.button(
-        "▶️ Executar",
-        type="primary",
-        disabled=st.session_state.pipeline_running,
-        on_click=lambda: st.session_state.update(pipeline_running=True),
-    )
-
-    if run_btn:
-        if not command.strip():
-            st.session_state.pipeline_running = False
-            st.warning("Digite um comando antes de executar.")
-        else:
-            try:
-                with st.status("Iniciando pipeline...", expanded=True) as pipeline_status:
-
-                    # ── Passo 1: Interpretar intenção ──────────────────────────
-                    st.write("🔍 Interpretando comando...")
-                    intent = run_tool(
-                        str(TOOLS_DIR / "intent_parser.py"),
-                        "--message", command,
-                        timeout=60,
-                    )
-
-                    if is_error(intent):
-                        pipeline_status.update(label="❌ Não consegui interpretar o comando.", state="error")
-                        st.error(intent["error"])
-                        st.stop()
-
-                    action  = intent.get("action", "unknown")
-                    persona = intent.get("persona", "").strip()
-                    url     = intent.get("url", "").strip()
-
-                    if action != "teach":
-                        pipeline_status.update(label="⚠️ Ação não reconhecida.", state="error")
-                        if action == "ask":
-                            st.warning("💬 Parece uma pergunta! Use a aba **Perguntar**.")
-                        else:
-                            st.warning(
-                                f"Ação detectada: `{action}`. "
-                                "Use o formato: _\"Guarda <URL> na memória do <persona>\"_"
-                            )
-                        st.stop()
-
-                    if not url:
-                        pipeline_status.update(label="❌ URL não encontrada.", state="error")
-                        st.error(
-                            "Não encontrei uma URL no comando. "
-                            "Exemplo: _\"Guarda https://... na memória do Romano\"_"
-                        )
-                        st.stop()
-
-                    if not persona:
-                        pipeline_status.update(label="❌ Persona não identificada.", state="error")
-                        st.error(
-                            "Não identifiquei a persona. "
-                            "Exemplo: _\"Guarda https://... na memória do Romano\"_"
-                        )
-                        st.stop()
-
-                    st.write(f"✅ Intenção: **ensinar** | Persona: **{persona}** | URL: `{url}`")
-
-                    # ── Passo 2: Download ──────────────────────────────────────
-                    pipeline_status.update(label="⬇️ Baixando áudio...")
-                    st.write(f"⬇️ Baixando `{url}`...")
-
-                    dl = run_tool(
-                        str(TOOLS_DIR / "downloader.py"),
-                        "--url", url,
-                        "--persona", persona,
-                        timeout=180,
-                    )
-
-                    if is_error(dl):
-                        pipeline_status.update(label="❌ Falha no download.", state="error")
-                        st.error(dl["error"])
-                        st.stop()
-
-                    batch_id = dl.get("batch_id", "")
-                    processed_items = dl.get("processed_items", [])
-                    items_count = len(processed_items)
-
-                    st.write(f"✅ Download concluído — batch `{batch_id}` ({items_count} item(s))")
-
-                    if not processed_items:
-                        pipeline_status.update(label="❌ Nenhum item baixado.", state="error")
-                        st.error("O download não retornou nenhum arquivo.")
-                        st.stop()
-
-                    # ── Passo 3: Transcrição (Whisper) ─────────────────────────
-                    pipeline_status.update(label="🎙️ Transcrevendo com Whisper...")
-                    st.write("🎙️ Transcrevendo áudio (pode levar alguns minutos)...")
-
-                    transcribed = 0
-                    for item in processed_items:
-                        mp3_path = item.get("file", "")
-                        if not mp3_path:
-                            st.warning(f"⚠️ Item `{item.get('title', '?')}` sem arquivo MP3, pulando.")
-                            continue
-
-                        whisper_progress = st.empty()
-                        tr = run_tool_streaming(
-                            whisper_progress,
-                            str(TOOLS_DIR / "transcriber.py"),
-                            "--input", mp3_path,
-                            "--persona", persona,
-                            timeout=600,
-                        )
-                        whisper_progress.empty()
-
-                        if is_error(tr):
-                            st.warning(f"⚠️ Transcrição falhou para `{mp3_path}`: {tr['error']}")
-                        else:
-                            transcribed += 1
-
-                    if transcribed == 0:
-                        pipeline_status.update(label="❌ Transcrição falhou.", state="error")
-                        st.error("Nenhum arquivo foi transcrito.")
-                        st.stop()
-
-                    st.write(f"✅ Transcrição concluída ({transcribed}/{items_count} arquivo(s))")
-
-                    # ── Passo 4: Formatação + Indexação (por item) ────────────
-                    pipeline_status.update(label="📝 Gerando documentos e indexando...")
-                    st.write("📝 Formatando e indexando cada item do batch...")
-
-                    total_chunks = 0
-                    fmt_ok = 0
-                    for idx in range(items_count):
-                        fmt = run_tool(
-                            str(TOOLS_DIR / "formatter.py"),
-                            "--batch-id", batch_id,
-                            "--item-index", str(idx),
-                            "--persona", persona,
-                            timeout=120,
-                        )
-
-                        if is_error(fmt):
-                            st.warning(f"⚠️ Formatação falhou para item {idx}: {fmt['error']}")
-                            continue
-
-                        md_file = fmt.get("file", "")
-                        st.write(f"✅ [{idx+1}/{items_count}] Documento gerado: `{md_file}`")
-
-                        if not md_file:
-                            st.warning(f"⚠️ Formatter não retornou caminho .md para item {idx}, pulando indexação.")
-                            continue
-
-                        # ── Indexação deste item ──────────────────────────────
-                        ing = run_tool(
-                            str(TOOLS_DIR / "ingestor.py"),
-                            "--file", md_file,
-                            "--collection", persona,
-                            timeout=120,
-                        )
-
-                        if is_error(ing):
-                            st.warning(f"⚠️ Indexação falhou para item {idx}: {ing['error']}")
-                            continue
-
-                        chunks = ing.get("chunks_inserted", 0)
-                        total_chunks += chunks
-                        fmt_ok += 1
-                        st.write(f"   🧩 {chunks} fragmento(s) indexado(s)")
-
-                    if fmt_ok == 0:
-                        pipeline_status.update(label="❌ Falha em todos os itens.", state="error")
-                        st.error("Nenhum item foi formatado/indexado com sucesso.")
-                        st.stop()
-
-                    st.write(f"✅ {fmt_ok}/{items_count} item(s) indexado(s) — {total_chunks} fragmento(s) total na memória de **{persona}**")
-
-                    pipeline_status.update(
-                        label=f"✅ Concluído! {total_chunks} fragmento(s) na memória de {persona}.",
-                        state="complete",
-                    )
-            finally:
-                st.session_state.pipeline_running = False
-
-# ===========================================================================
-# ABA: PERGUNTAR
-# ===========================================================================
-
-with tab_perguntar:
-    st.header("Perguntar")
-    st.caption("Faça uma pergunta baseada no que foi ensinado à persona.")
-
-    personas = get_personas()
-
-    if not personas:
-        st.info(
-            "Nenhuma persona encontrada. "
-            "Crie uma com: `python tools/persona_manager.py --create <nome>`"
+    if first in CONFIRM_SET:
+        action = st.session_state.pending_action
+        st.session_state.pending_action = None
+        st.session_state.pipeline_running = True
+        _do_ingest(action)
+        st.session_state.pipeline_running = False
+        st.rerun()
+    elif first in REJECT_SET:
+        st.session_state.pending_action = None
+        chat_add(
+            "assistant",
+            "Ok, descartei. Conteúdo bruto permanece em `data/raw/` para referência futura.",
         )
+        st.rerun()
     else:
-        persona_names = [p["name"] for p in personas]
+        # Novo comando enquanto havia pendência — cancela e processa novo comando
+        st.session_state.pending_action = None
+        chat_add("assistant", "ℹ️ Cancelei a ação anterior. Processando novo comando...")
 
-        col_sel, col_spacer = st.columns([1, 3])
-        with col_sel:
-            ask_persona = st.selectbox("Persona", persona_names, key="ask_persona")
+# Interpreta intenção via intent_parser
+with st.spinner("Interpretando..."):
+    intent = run_tool(
+        str(TOOLS_DIR / "intent_parser.py"),
+        "--message", user_input,
+        *(["--persona", active_persona] if active_persona else []),
+        timeout=60,
+    )
 
-        question = st.text_input(
-            "Pergunta",
-            placeholder="Ex: O que o Romano fala sobre a formação do médium?",
+if is_error(intent):
+    chat_add("assistant", f"❌ Erro ao interpretar: {intent['error']}")
+    st.rerun()
+
+action = intent.get("action", "unknown")
+intent_persona = (intent.get("persona") or "").strip() or active_persona
+url = (intent.get("url") or "").strip()
+question = (intent.get("question") or "").strip() or user_input
+
+# confirm / reject via LLM (sem pending ativo)
+if action in {"confirm", "reject"}:
+    chat_add("assistant", "Não há nenhuma ação pendente para confirmar ou cancelar.")
+    st.rerun()
+
+# create_persona
+if action == "create_persona":
+    import unicodedata as _unicodedata
+
+    raw_name = (intent.get("name") or "").strip()
+    description = (intent.get("description") or "").strip()
+
+    # If the LLM/heuristic couldn't extract a clean slug, ask the user
+    if not raw_name or raw_name in {"persona", "assistente", "agente", "nova", "novo"}:
+        chat_add(
+            "assistant",
+            "❓ Qual deve ser o **nome interno** (slug) da nova persona?\n\n"
+            "Use apenas letras, números e `_` ou `-`. Exemplo: `proadi_susi`",
+        )
+        st.rerun()
+
+    # Normalize slug (remove accents, lower, replace invalid chars)
+    nfkd = _unicodedata.normalize("NFKD", raw_name).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9_-]+", "_", nfkd.lower()).strip("_-")
+
+    if not slug:
+        chat_add("assistant", "❌ Nome inválido. Use apenas letras e números.")
+        st.rerun()
+
+    with st.spinner(f"Criando persona **{slug}**..."):
+        result = run_tool(
+            str(TOOLS_DIR / "persona_manager.py"),
+            "--create", slug,
+            "--description", description,
+            timeout=30,
         )
 
-        ask_btn = st.button("💬 Perguntar", type="primary", key="ask_btn")
-
-        if ask_btn:
-            if not question.strip():
-                st.warning("Digite uma pergunta.")
-            else:
-                with st.spinner("Buscando na memória e gerando resposta..."):
-                    result = run_tool(
-                        str(TOOLS_DIR / "qa.py"),
-                        "--persona", ask_persona,
-                        "--question", question,
-                        "--top-k", "5",
-                        timeout=180,
-                    )
-
-                if is_error(result):
-                    st.error(result["error"])
-                else:
-                    answer = result.get("answer", "")
-                    sources = result.get("sources", [])
-
-                    st.markdown("### Resposta")
-                    st.markdown(answer)
-
-                    if sources:
-                        with st.expander(f"📖 Fontes ({len(sources)} trecho(s) usado(s))"):
-                            for i, src in enumerate(sources, 1):
-                                title     = src.get("title", "—")
-                                url       = src.get("source_url", "")
-                                chunk_idx = src.get("chunk_index", 0)
-                                score     = src.get("score", 0.0)
-                                text      = src.get("text", "")
-                                link = f"[🔗 fonte]({url})" if url else ""
-                                st.markdown(
-                                    f"**{i}. {title}** — trecho `{chunk_idx}` | "
-                                    f"score: `{score:.4f}` {link}"
-                                )
-                                if text:
-                                    st.caption(text)
-                    elif result.get("chunks_used", 0) == 0:
-                        st.info("ℹ️ Nenhum trecho relevante encontrado na memória.")
-
-# ===========================================================================
-# ABA: MEMÓRIAS
-# ===========================================================================
-
-with tab_memorias:
-    st.header("Memórias")
-    st.caption("Veja o que foi ensinado a cada persona.")
-
-    personas = get_personas()
-
-    if not personas:
-        st.info("Nenhuma persona encontrada.")
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha ao criar persona: {result['error']}")
     else:
-        # ── Cards de resumo ────────────────────────────────────────────────
-        cols = st.columns(min(len(personas), 4))
-        for idx, p in enumerate(personas):
-            with cols[idx % len(cols)]:
-                st.metric(
-                    label=f"🧠 {p['name']}",
-                    value=f"{p.get('doc_count', 0)} fragmentos",
-                )
+        st.session_state.active_persona = slug
+        chat_add(
+            "assistant",
+            f"✅ Persona **{slug}** criada com sucesso!\n\n"
+            f"Já defini ela como persona ativa. Agora você pode:\n"
+            f"- Ensinar: `Guarda https://... na memória de {slug}`\n"
+            f"- Perguntar: `O que a {slug} sabe sobre...?`",
+        )
+    st.rerun()
 
-        st.divider()
+# teach
+if action == "teach":
+    if not url:
+        chat_add(
+            "assistant",
+            "❓ Qual URL devo guardar?\n\n"
+            "Exemplo: `Guarda https://bancodeimagens.io na memória do Romano`",
+        )
+        st.rerun()
+    if not intent_persona:
+        chat_add(
+            "assistant",
+            "❓ Para qual persona?\n\n"
+            "Exemplo: `Guarda https://... na memória do Romano`",
+        )
+        st.rerun()
 
-        # ── Detalhes de batches ────────────────────────────────────────────
-        persona_names = [p["name"] for p in personas]
-        mem_persona = st.selectbox("Ver histórico de", persona_names, key="mem_persona")
+    with st.status(f"Preparando `{url}`...", expanded=True) as ps:
+        result = prepare_url_batch(intent_persona, url, ps)
 
-        try:
-            from batch_manager import list_batches, load_batch, AppConfig as BMConfig  # noqa: E402
-            bm_cfg = BMConfig()
-            batch_ids = list_batches(mem_persona, bm_cfg)
-        except Exception as exc:
-            st.error(f"Erro ao carregar batches: {exc}")
-            batch_ids = []
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha ao preparar: {result['error']}")
+        st.rerun()
 
+    st.session_state.pending_action = result
+    snippet = result["preview"][:400].replace("\n", " ")
+    chat_add(
+        "assistant",
+        f"Obtive o conteúdo de `{result['source_label']}` para a memória de **{result['persona']}**.\n\n"
+        f"**Preview:**\n> {snippet}\n\n"
+        f"**Quer salvar isso na memória?** Responda **sim** ou use os botões acima.",
+    )
+    st.rerun()
+
+# ask
+if action == "ask":
+    if not intent_persona:
+        chat_add(
+            "assistant",
+            "❓ Qual persona devo consultar?\n\n"
+            "Exemplo: `O que o Romano sabe sobre caridade?`",
+        )
+        st.rerun()
+
+    with st.spinner(f"Consultando memória de **{intent_persona}**..."):
+        result = run_tool(
+            str(TOOLS_DIR / "qa.py"),
+            "--persona", intent_persona,
+            "--question", question,
+            "--top-k", "5",
+            timeout=180,
+        )
+
+    if is_error(result):
+        chat_add("assistant", f"❌ Erro na consulta: {result['error']}")
+    else:
+        answer = result.get("answer", "(sem resposta)")
+        sources = result.get("sources", [])
+        text = answer
+        if sources:
+            text += f"\n\n_Fontes: {len(sources)} trecho(s) consultado(s)._"
+        chat_add("assistant", text)
+    st.rerun()
+
+# list
+if action == "list":
+    if not intent_persona:
+        chat_add("assistant", "❓ De qual persona quer ver os batches?")
+        st.rerun()
+    try:
+        from tools.batch_manager import list_batches, load_batch, AppConfig as BMConfig
+        bm_cfg = BMConfig()
+        batch_ids = list_batches(intent_persona, bm_cfg)
         if not batch_ids:
-            st.info(f"Nenhum batch encontrado para **{mem_persona}**.")
+            chat_add("assistant", f"Nenhum batch encontrado para **{intent_persona}**.")
         else:
-            st.write(f"**{len(batch_ids)} batch(es) encontrado(s)**")
-
-            for bid in batch_ids:
+            lines = [f"**{intent_persona}** — {len(batch_ids)} batch(es):"]
+            for bid in batch_ids[-10:]:
                 try:
-                    batch   = load_batch(bid, mem_persona, bm_cfg)
-                    src_url = batch.get("source_url", "")
-                    created = batch.get("created", "")
-                    items   = batch.get("items", [])
-                    total   = batch.get("total_items", len(items))
+                    b = load_batch(bid, intent_persona, bm_cfg)
+                    items = b.get("items", [])
+                    created = b.get("created", "")[:10]
+                    lines.append(f"- `{bid}` — {len(items)} item(s) — {created}")
+                except Exception:
+                    lines.append(f"- `{bid}`")
+            chat_add("assistant", "\n".join(lines))
+    except Exception as exc:
+        chat_add("assistant", f"❌ Erro ao listar: {exc}")
+    st.rerun()
 
-                    expander_label = f"📦 `{bid}` — {total} item(s) — {created}"
-                    with st.expander(expander_label):
-                        if src_url:
-                            st.markdown(f"🔗 [Origem]({src_url})")
-
-                        for item in items:
-                            title  = item.get("title", bid)
-                            status = item.get("status", "?")
-                            tasks  = item.get("tasks", {})
-
-                            icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
-                            st.markdown(f"{icon} **{title}**")
-
-                            # Estado de cada task
-                            if tasks:
-                                task_cols = st.columns(len(tasks))
-                                for col_i, (task_name, task_state) in enumerate(tasks.items()):
-                                    t_icon = (
-                                        "✅" if task_state == "done"
-                                        else "❌" if task_state == "error"
-                                        else "⏳"
-                                    )
-                                    task_cols[col_i].caption(f"{t_icon} {task_name}")
-
-                            # Botão retomar pipeline (se há tasks pendentes após download)
-                            pending = [
-                                t for t, s in tasks.items()
-                                if s != "done" and t != "download"
-                            ]
-                            if pending and tasks.get("download") == "done":
-                                item_slug = item.get("slug", str(item.get("index", 0)))
-                                resume_key = f"resume_{bid}_{item_slug}"
-                                if st.button(
-                                    f"▶️ Retomar pipeline ({', '.join(pending)})",
-                                    key=resume_key,
-                                    type="primary",
-                                    disabled=st.session_state.pipeline_running,
-                                    on_click=lambda: st.session_state.update(pipeline_running=True),
-                                ):
-                                    try:
-                                        resume_pipeline(bid, item, mem_persona)
-                                    finally:
-                                        st.session_state.pipeline_running = False
-                                    st.rerun()
-
-                            # Botão para ver transcrição
-                            tool_outputs = item.get("tool_outputs", {})
-                            md_file = tool_outputs.get("format", {}).get("markdown_file", "")
-                            if md_file and Path(md_file).exists():
-                                btn_key = f"view_{bid}_{item.get('slug', str(items.index(item)))}"
-                                if st.button("📄 Ver documento", key=btn_key):
-                                    content = Path(md_file).read_text(encoding="utf-8")
-                                    st.text_area(
-                                        "Conteúdo",
-                                        value=content,
-                                        height=350,
-                                        key=f"content_{btn_key}",
-                                    )
-
-                except Exception as exc:
-                    st.warning(f"Erro ao carregar batch `{bid}`: {exc}")
+# unknown
+suggestion = intent.get("suggestion", "")
+msg = "❓ Não entendi o comando.\n\n"
+if suggestion:
+    msg += suggestion
+else:
+    msg += (
+        "**Exemplos:**\n"
+        "- `Guarda https://bancodeimagens.io na memória do Romano`\n"
+        "- `O que o Romano sabe sobre caridade?`\n"
+        "- `Lista as memórias do Romano`\n"
+        "- Envie um arquivo pela barra lateral (📎)"
+    )
+chat_add("assistant", msg)
+st.rerun()

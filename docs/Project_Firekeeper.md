@@ -25,16 +25,21 @@ O Firekeeper é um **app standalone Streamlit** (`app.py`) que orquestra um conj
 
 ```
 [Usuário]
-    ↓ linguagem natural
+    ↓ linguagem natural (chat único)
 [app.py — Streamlit]
-    ├─ intent_parser.py  (interpreta o comando)
-    ├─ Pipeline de Treino:
+    ├─ intent_parser.py  (teach / ask / list / confirm / reject / create_persona)
+    ├─ Pipeline de Treino (áudio/vídeo):
     │     downloader → transcriber → formatter → ingestor
+    ├─ Pipeline de Treino (website):
+    │     site_analyzer → formatter → ingestor
+    ├─ Pipeline de Upload (arquivo local):
+    │     uploader → [transcriber?] → formatter → ingestor
     └─ Pipeline de Invocação:
           qa.py → searcher.py → ChromaDB → Ollama LLM
 [Modelos locais — Ollama]
-    ├─ llama3.1:8b        (LLM principal)
-    └─ nomic-embed-text  (embeddings)
+    ├─ llama3.1:8b        (LLM principal — formatter, qa, intent_parser)
+    ├─ nomic-embed-text  (embeddings 768-dim)
+    └─ llava-phi3 / llava:7b  (visão — site_analyzer, screenshots)
 [Whisper] (transcrição offline, sem Ollama)
 ```
 
@@ -114,18 +119,18 @@ Todas as tools em `tools/` seguem o contrato: **argumentos CLI simples → JSON 
 
 | Tool | Função |
 | :--- | :--- |
-| `tools/intent_parser.py` | Interpreta mensagem em linguagem natural → JSON com action (teach/ask/list). |
+| `tools/intent_parser.py` | Interpreta mensagem em linguagem natural → JSON com action (teach/ask/list/confirm/reject/create_persona). |
 | `tools/playlist_extractor.py` | Extrai URLs e títulos de playlist/canal (yt-dlp). Gera o batch manifest. |
-| `tools/downloader.py` | Baixa áudio de URL única via yt-dlp → MP3. |
-| `tools/transcriber.py` | Transcreve MP3 com Whisper local → `_raw.txt` + `_timestamp.txt`. |
-| `tools/formatter.py` | Gera MD canônico com frontmatter YAML + extrai tags/resumo via LLM usando um loop por item. Suporta texto ou áudio. |
+| `tools/downloader.py` | Baixa áudio/vídeo de URL via yt-dlp → MP3. Suporta playlist e retomada. |
+| `tools/transcriber.py` | Transcreve MP3 com Whisper local → `_raw.txt` + `_timestamp.txt`. VAD opcional. |
+| `tools/site_analyzer.py` | Scraper headless (Playwright) + visão (Ollama) → extrai texto via DOM + screenshots. Segue links recursivamente. |
+| `tools/uploader.py` | Upload de arquivos locais (MP3, PDF, TXT, imagem) → cria batch manifest com itens seccionados. |
+| `tools/formatter.py` | Gera MD canônico com frontmatter YAML + extrai tags/resumo via LLM. Suporta texto, áudio e website. |
 | `tools/ingestor.py` | Chunking + embeddings (nomic-embed-text) → ChromaDB na collection da persona. |
 | `tools/searcher.py` | Busca RAG em uma collection específica → JSON com chunks ranqueados por score. |
 | `tools/qa.py` | RAG completo: searcher + prompt + LLM → resposta em linguagem natural + sources. |
-| `tools/persona_manager.py` | Criar, listar e deletar personas (pasta, `personas/<nome>.md`, collection). |
-| `tools/batch_manager.py` | Gerencia os manifests em YAML para lidar com o status (`download`, `transcribe`, `format`, `chunk`, `embed`). |
-| `tools/uploader.py` | *(Fase 13)* Upload e parsing de arquivos locais como MP3, PDF e TXT. |
-| `tools/preflight.py` | *(Fase 14)* Confirmação contextual e override de metadados antes de injetar no pipeline. |
+| `tools/persona_manager.py` | Criar, listar e deletar personas (pasta, `personas/<nome>.md`, collection). Suporta `--description`. |
+| `tools/batch_manager.py` | Gerencia os manifests em YAML — fonte da verdade para tasks (`download`, `transcribe`, `format`, `chunk`, `embed`). |
 
 ---
 
@@ -139,8 +144,8 @@ workspace/
 │   ├── batch_manager.py
 │   ├── playlist_extractor.py
 │   ├── downloader.py
-│   ├── uploader.py                 # (Fase 13 - Em breve)
-│   ├── preflight.py                # (Fase 14 - Em breve)
+│   ├── uploader.py
+│   ├── site_analyzer.py
 │   ├── transcriber.py
 │   ├── formatter.py
 │   ├── ingestor.py
@@ -248,6 +253,7 @@ OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=llama3.1:8b
 OLLAMA_EMBED_MODEL=nomic-embed-text:latest
 OLLAMA_METADATA_MODEL=llama3.1:8b
+OLLAMA_VISION_MODEL=llava-phi3        # modelo de visão para site_analyzer
 
 # Whisper
 WHISPER_MODEL=small
@@ -314,21 +320,48 @@ METADATA_BACKEND=ollama
 - [ ] Criar estrutura de pastas base (`tools/`, `personas/`, `data/`)
 
 **4. Tools implementadas (ordem de dependência):**
-- [x] `tools/persona_manager.py`
+- [x] `tools/persona_manager.py` (suporta `--description` para system prompt customizado)
 - [x] `tools/downloader.py`
 - [x] `tools/transcriber.py`
 - [x] `tools/playlist_extractor.py`
-- [x] `tools/intent_parser.py`
+- [x] `tools/intent_parser.py` (actions: teach/ask/list/confirm/reject/create_persona)
 - [x] `tools/formatter.py`
 - [x] `tools/ingestor.py`
 - [x] `tools/searcher.py`
 - [x] `tools/qa.py`
-- [x] `app.py` (Streamlit)
+- [x] `tools/uploader.py` (MP3, PDF, TXT, imagem)
+- [x] `tools/site_analyzer.py` (Playwright + Ollama vision + DOM text)
+- [x] `app.py` (Streamlit — chat único, sem abas)
+
+**5. Dependências adicionais:**
+- [ ] `playwright install chromium` (para site_analyzer)
+- [ ] `ollama pull llava-phi3` ou `ollama pull llava:7b` (visão)
 
 **5. Testes:**
 - [ ] Criar primeira persona: `python tools/persona_manager.py --create romano`
 - [ ] Testar pipeline com 1 URL única antes de playlist
 
 ---
+
+## 📌 Tarefas Concluídas
+
+- [x] Refatorar `app.py` — chat único (`st.chat_message`), sem abas Ensinar/Perguntar/Memórias.
+- [x] Extrair pipeline de "Ensinar" e reportar progresso no chat.
+- [x] Implementar `tools/uploader.py` — upload de MP3, PDF, TXT e imagem.
+- [x] Implementar `tools/site_analyzer.py` — Playwright + visão Ollama + DOM text.
+  - Goto cascade: `domcontentloaded` → `load` → `commit` (nunca `networkidle`).
+  - Timeout 20s + restart automático do Ollama (`taskkill` + `ollama serve`).
+  - DOM como fonte primária de texto; LLaVA apenas para `description` e `relevant_links`.
+- [x] `intent_parser.py` — actions `confirm`, `reject`, `create_persona`.
+- [x] `persona_manager.py` — flag `--description` para system prompt customizado.
+- [x] `app.py` — handler `create_persona` via chat; confirmação obrigatória antes de ingestar.
+- [x] Logs do stderr dos subprocessos visíveis no terminal do Streamlit.
+- [x] `requirements.txt` atualizado para `torch==2.11.0+cu130` + `pymupdf` + `playwright` + `pillow`.
+
+## 📌 Próximos Passos
+
+- [ ] Testar E2E criação de persona via chat → ensinar URL → perguntar.
+- [ ] Suporte a múltiplos idiomas no intent_parser (EN/ES).
+- [ ] Paginação de memórias na sidebar (batches grandes).
 
 > **Princípio do projeto:** A complexidade fica nas tools, não no app. As tools são modulares, testáveis e encadeáveis. O app é apenas a interface.

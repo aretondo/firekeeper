@@ -1,6 +1,6 @@
---extra-index-url https://download.pytorch.org/whl/cu126
+--extra-index-url https://download.pytorch.org/whl/cu130
 
-torch==2.11.0+cu126
+torch==2.11.0+cu130
 yt-dlp
 openai-whisper
 chromadb
@@ -9,4 +9,8 @@ langchain-community
 ollama
 python-frontmatter
 python-dotenv
+pyyaml
+pymupdf
 streamlit
+playwright
+Pillow

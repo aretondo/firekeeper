@@ -85,8 +85,8 @@ def resolve_input(root: Path, input_value: str) -> Path:
 
     if not input_path.exists():
         emit_error(f"Arquivo de audio nao encontrado: {input_value}")
-    if input_path.suffix.lower() not in {".mp3", ".wav", ".m4a", ".mp4", ".webm"}:
-        emit_error("Formato de audio invalido. Use mp3, wav, m4a, mp4 ou webm")
+    if input_path.suffix.lower() not in {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".mp4", ".webm"}:
+        emit_error("Formato de audio invalido. Use mp3, wav, m4a, aac, ogg, mp4 ou webm")
 
     return input_path
 
