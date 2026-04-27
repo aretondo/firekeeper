@@ -1363,3 +1363,29 @@ app.py (Streamlit — chat único, sem abas)
 - [x] Ativar nova persona como `st.session_state.active_persona`
 - [x] Confirmar no chat com instruções de uso
 
+---
+
+## BUGS CONHECIDOS / PENDENTES
+
+### BUG-01 — `charmap` codec ao consultar persona (Windows)
+
+**Erro:**
+```
+❌ Erro na consulta: Falha inesperada: 'charmap' codec can't encode character '\u0301' in position 8842: character maps to <undefined>
+```
+
+**Causa provável:** Alguma tool (`qa.py`, `searcher.py` ou `formatter.py`) abre ou escreve arquivo de texto sem forçar `encoding="utf-8"`. No Windows, o codec padrão é `cp1252` (charmap), que não suporta caracteres como `\u0301` (acento combinado) presentes em textos em português.
+
+**Onde investigar:**
+- `tools/qa.py` — leitura do system prompt da persona ou montagem do prompt RAG
+- `tools/searcher.py` — leitura de chunks do ChromaDB ou escrita de saída
+- `tools/formatter.py` — escrita do `.md` gerado
+- `subprocess.run()` em `app.py` sem `encoding="utf-8"` no stdout/stderr
+
+**Fix aplicado em `app.py`:**
+- `sys.stdout.reconfigure(encoding="utf-8")` e `sys.stderr.reconfigure(encoding="utf-8")` no início do processo Streamlit.
+- `env={"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}` passado para todos os `subprocess.run()` e `subprocess.Popen()` → todas as tools filhas herdam UTF-8 automaticamente.
+- `encoding="utf-8"` em ambos os subprocess calls.
+
+**Status:** ✅ Resolvido
+

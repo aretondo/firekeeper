@@ -22,6 +22,12 @@ from pathlib import Path
 
 import streamlit as st
 
+# Garante UTF-8 no stdout/stderr do próprio processo Streamlit (Windows cp1252 fix)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 # ---------------------------------------------------------------------------
 # Caminhos
 # ---------------------------------------------------------------------------
@@ -67,11 +73,17 @@ apply_theme(st.session_state.theme)
 # ---------------------------------------------------------------------------
 
 
+# Env passado a todos os subprocessos: força UTF-8 no stdout/stderr deles (Windows fix)
+import os as _os
+_SUBPROCESS_ENV = {**_os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+
 def run_tool(*args: str, timeout: int = 300) -> dict:
     cmd = [sys.executable] + [str(a) for a in args]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, cwd=str(ROOT),
+            cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            cwd=str(ROOT), env=_SUBPROCESS_ENV,
         )
         # Echo subprocess stderr to our own terminal (useful during development)
         if proc.stderr.strip():
@@ -99,7 +111,7 @@ def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> 
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, cwd=str(ROOT),
+            text=True, encoding="utf-8", cwd=str(ROOT), env=_SUBPROCESS_ENV,
         )
     except Exception as exc:
         return {"error": str(exc), "step": "app"}
