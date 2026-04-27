@@ -90,7 +90,10 @@ def embed_query(query: str, cfg: dict[str, Any]) -> list[float]:
             log_stderr(f"embedding query com ollama ({cfg['ollama_embed_model']})")
             return _ollama_embed(query, cfg["ollama_embed_model"])
         except Exception as exc:
-            log_stderr(f"ollama embed falhou ({exc}), usando local_hash")
+            emit_error(
+                f"Ollama indisponível para embeddings: {exc}. "
+                "Verifique se o Ollama está instalado e rodando (ollama serve)."
+            )
     return _local_hash_embed(query)
 
 

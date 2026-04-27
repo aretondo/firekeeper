@@ -806,7 +806,215 @@ with st.status("Processando...") as status:
 
 ---
 
-## FASE 13 — Empacotamento e Distribuição
+## FASE 13 — `tools/uploader.py` — Upload de Arquivos Locais
+
+**Objetivo:** Permitir que o usuário treine uma persona a partir de arquivos locais (MP3, WAV, TXT, PDF, imagens) além de URLs. O uploader normaliza qualquer entrada para o formato que o pipeline já entende — cria um batch manifest e escreve o `_raw.txt` no lugar certo — sem alterar `formatter.py` nem `ingestor.py`.
+
+**Modelo de visão recomendado:** `llava:7b` via Ollama (usa ~4.5 GB VRAM, ideal para RTX 3070 Ti com 8 GB). Melhor qualidade que `moondream` e cabe confortavelmente na VRAM disponível.
+
+**Roteamento por tipo de arquivo:**
+
+| Entrada | Pré-processamento | Task `transcribe` | Continua para |
+| :--- | :--- | :--- | :--- |
+| `mp3 / wav / m4a` | nenhum | `pending` → Whisper roda normalmente | formatter → ingestor |
+| `txt` | normalizar encoding | copia como `_raw.txt`, marca `skipped` | formatter → ingestor |
+| `pdf` | PyMuPDF extrai texto por página | salva como `_raw.txt`, marca `skipped` | formatter → ingestor |
+| `image (jpg/png/webp/gif)` | LLaVA descreve + OCR | salva descrição como `_raw.txt`, marca `skipped` | formatter → ingestor |
+
+**Insight de arquitetura:** o `formatter.py` já lê `tool_outputs.transcribe.raw_file` do batch. O uploader apenas cria o batch e escreve o `_raw.txt` — o formatter e o ingestor rodam idênticos a qualquer outro pipeline.
+
+**Livros e documentos grandes — splitting de itens:**
+
+Um PDF de 300 páginas ou um TXT de 400 KB não deve ser um único item de batch: o contexto do LLM explodiria no `formatter.py` e os embeddings perderiam especificidade. A solução é dividir no nível de **item do batch** (não de chunk do ingestor): um livro = um batch com N itens, cada item = uma seção do livro com seu próprio `_raw.txt`, resumo, tags e embedding.
+
+Parâmetros configuráveis via `.env`:
+- `PDF_PAGES_PER_SECTION=20` — páginas por item para PDFs grandes
+- `TEXT_CHARS_PER_SECTION=12000` — chars por item para TXTs grandes (quebra sempre em boundary de `\n\n`, nunca no meio de uma frase)
+
+---
+
+### Dependências novas
+
+- [ ] `requirements.txt`: adicionar `pymupdf`
+- [ ] `.env`: adicionar `OLLAMA_VISION_MODEL=llava:7b`
+- [ ] `.env`: adicionar `PDF_PAGES_PER_SECTION=20`
+- [ ] `.env`: adicionar `TEXT_CHARS_PER_SECTION=12000`
+- [ ] Documentar na `Readme_Tools.md`: `ollama pull llava:7b` (uma vez após setup)
+
+---
+
+### Tarefas de Implementação
+
+#### batch_manager.py — suporte a `source_type`
+- [ ] Adicionar campo `source_type` no manifest: `"url"` | `"audio_file"` | `"text_file"` | `"pdf_file"` | `"image_file"`. Compatível com manifests antigos (default `"url"` se ausente).
+
+#### formatter.py — aceitar overrides de metadados via CLI
+- [ ] Adicionar argumento `--title <texto>` — sobrescreve o título extraído do batch
+- [ ] Adicionar argumento `--notes <texto>` — contexto extra do usuário, inserido no markdown como seção `## Contexto do usuário` após o frontmatter
+- [ ] Adicionar argumento `--extra-tags <tag1,tag2>` — tags complementares às extraídas pela LLM (merge, sem duplicatas)
+- [ ] Esses args têm prioridade sobre os valores do batch e da LLM
+
+#### downloader.py — suporte a seleção de items de playlist
+- [ ] Adicionar argumento `--url-list <url1,url2,...>` — quando presente, baixa apenas as URLs especificadas (ignorando o restante da playlist). Usado pelo app.py quando o usuário desmarca items no pre-flight.
+
+#### tools/uploader.py — implementação principal
+- [ ] Criar `tools/uploader.py` com CLI: `--file <caminho> --persona <nome> [--type auto]`
+- [ ] `detect_file_type(path) -> str` — detecta por extensão + magic bytes (primeiros 8 bytes do arquivo), não só extensão. Retorna: `"audio"` | `"text"` | `"pdf"` | `"image"` | `"unsupported"`
+- [ ] `route_audio(path, batch_id, persona, cfg)` — cria batch com `source_type: "audio_file"`, `downloaded_file = path`, deixa `transcribe: pending`. Retorna `needs_transcription: True`
+- [ ] `route_text(path, batch_id, persona, cfg)` — detecta encoding (tentar UTF-8, fallback latin-1), lê conteúdo, aplica splitting se `len > TEXT_CHARS_PER_SECTION` (quebra em `\n\n`), cria um item de batch por seção. Cada item: salva `_raw.txt` em `data/raw/<persona>/<batch_id>/`, atualiza `tool_outputs.transcribe.raw_file`, marca `transcribe: skipped`
+- [ ] `route_pdf(path, batch_id, persona, cfg)` — PyMuPDF: extrai texto página a página. Se `total_pages <= PDF_PAGES_PER_SECTION`: um item único. Se `total_pages > PDF_PAGES_PER_SECTION`: divide em grupos de `PDF_PAGES_PER_SECTION` páginas, cada grupo = um item. Título de cada item: `"{titulo_base} — Págs. {start}–{end}"`. Extrai `title` dos metadados PDF (se disponível) como título base. Salva `_raw.txt` por item com separador `\n\n--- Página N ---\n\n` entre páginas
+- [ ] `route_image(path, batch_id, persona, cfg)` — chama `llava:7b` via Ollama com prompt: *"Descreva esta imagem em detalhes. Se houver texto visível, transcreva-o integralmente na língua original. Inclua todo contexto visual relevante."* Salva resposta como `_raw.txt`. Cria um item único no batch com `source_type: "image_file"`, `transcribe: skipped`
+- [ ] Saída JSON:
+  ```json
+  {
+    "status": "done",
+    "batch_id": "20260427_143200",
+    "source_type": "pdf_file",
+    "total_items": 18,
+    "needs_transcription": false,
+    "persona": "romano"
+  }
+  ```
+- [ ] Tratar erros: arquivo não encontrado, tipo não suportado (JSON de erro claro), PDF corrompido, Ollama offline quando processando imagem
+
+#### app.py — integração do uploader na aba Ensinar
+- [ ] Adicionar `st.file_uploader` na aba Ensinar, acima do campo de texto existente. Aceitar múltiplos arquivos (`accept_multiple_files=True`). Tipos: `mp3, wav, m4a, txt, pdf, jpg, jpeg, png, webp, gif`
+- [ ] Quando arquivo(s) forem enviados: salvar em diretório temporário seguro (`tempfile.mkdtemp()`), deletar ao finalizar o pipeline (bloco `finally`)
+- [ ] Para cada arquivo: chamar `uploader.py`, verificar `needs_transcription` na resposta
+  - Se `needs_transcription: True`: seguir pipeline normal com `run_tool_streaming` para Whisper
+  - Se `needs_transcription: False`: pular etapa Whisper, ir direto para formatter
+- [ ] Para N arquivos: processar em sequência (um batch por arquivo)
+- [ ] O pre-flight (Fase 14) roda antes do `uploader.py` — ver integração na Fase 14
+
+---
+
+### Tarefas de Teste
+
+- [ ] **Teste 1 — Upload MP3:** Whisper roda normalmente, pipeline completo, batch atualizado com todas as tasks `done`
+- [ ] **Teste 2 — Upload TXT simples:** pula transcrição (`transcribe: skipped`), formatter + ingestor rodam, `.md` gerado com conteúdo correto
+- [ ] **Teste 3 — Upload PDF pequeno (≤ 20 págs):** texto extraído, item único no batch, metadata do PDF usado como título
+- [ ] **Teste 4 — Upload PDF grande (livro, > 100 págs):** batch criado com N itens (págs. 1–20, 21–40, etc.), cada item com `_raw.txt` próprio. Verificar que o formatter processa cada item independentemente
+- [ ] **Teste 5 — Upload TXT grande (livro):** arquivo de ~150 KB → N itens no batch, cada um com ~12 KB de conteúdo, quebras sempre em `\n\n`
+- [ ] **Teste 6 — Upload imagem com texto visível:** LLaVA transcreve o texto presente na imagem no `_raw.txt`
+- [ ] **Teste 7 — Upload imagem sem texto (foto):** LLaVA gera descrição visual útil para embedding semântico
+- [ ] **Teste 8 — Múltiplos arquivos de uma vez:** 2 PDFs e 1 TXT → 3 batches criados, processados em sequência
+- [ ] **Teste 9 — Tipo não suportado (ex: `.docx`):** erro amigável na UI, sem crash, nenhum batch criado
+- [ ] **Teste 10 — PDF corrompido:** erro tratado, JSON de erro claro, pipeline não avança
+
+---
+
+## FASE 14 — Confirmação Contextual (pre-flight)
+
+**Objetivo:** Antes de iniciar qualquer pipeline de treino — seja via URL ou arquivo local — o sistema extrai metadados, exibe um preview contextual e solicita confirmação do usuário. O pipeline só começa após aprovação explícita. O usuário pode editar título, adicionar notas e contexto, ajustar tags e (para playlists e livros) selecionar quais items processar.
+
+**Fluxo resumido:**
+```
+URL ou arquivo → preflight.py (extrai metadados, sem download)
+                     ↓
+               preflight_dialog() no Streamlit
+               - preview do conteúdo / lista de items
+               - campos editáveis: título, notas, tags
+               - para playlist: checkboxes por item
+               - para PDF/TXT grande: ajuste de tamanho de seção
+               - para imagem: descrição LLaVA editável
+                     ↓
+         usuário confirma → pipeline inicia com metadados enriquecidos
+         usuário cancela → nenhum batch criado
+```
+
+---
+
+### Tarefas de Implementação
+
+#### tools/preflight.py — tool auxiliar de extração de metadados
+- [ ] Criar `tools/preflight.py` com dois modos de operação:
+
+**Modo URL (`--url <URL>`):**
+- [ ] Chamar `yt-dlp --extract-info` (sem download) para obter metadados
+- [ ] Detectar `"single"` vs `"playlist"` (presença de `entries` na resposta)
+- [ ] Saída para URL única:
+  ```json
+  {
+    "type": "single",
+    "title": "03.06.2025 - Cap. XVII - Sede Perfeitos",
+    "duration_seconds": 2847,
+    "channel": "Reflexões Espíritas",
+    "thumbnail_url": "https://...",
+    "url": "https://soundcloud.com/..."
+  }
+  ```
+- [ ] Saída para playlist:
+  ```json
+  {
+    "type": "playlist",
+    "title": "Sede Perfeitos — Série Completa",
+    "total_items": 12,
+    "total_duration_seconds": 34164,
+    "items": [
+      {"index": 0, "title": "...", "duration_seconds": 2847, "url": "..."},
+      ...
+    ]
+  }
+  ```
+- [ ] Tratar: URL inválida, yt-dlp offline, playlist privada — retornar JSON de erro claro
+
+**Modo arquivo (`--file <path>`):**
+- [ ] Áudio: usar `ffprobe -v quiet -print_format json -show_format` para extrair duração e tamanho. Saída: `{file_type: "audio", duration_seconds, size_bytes, suggested_title}`
+- [ ] TXT: ler primeiros 500 chars como preview, detectar encoding, calcular número estimado de seções. Saída: `{file_type: "text", size_bytes, preview_text, suggested_title, encoding, estimated_sections}`
+- [ ] PDF: PyMuPDF extrai título dos metadados (se disponível), conta páginas, lê primeiro parágrafo como preview. Saída: `{file_type: "pdf", page_count, size_bytes, preview_text, suggested_title, estimated_sections}`
+- [ ] Imagem: chamar `llava:7b` via Ollama com descrição completa (roda no pre-flight para que o usuário veja e possa editar antes de confirmar). Saída: `{file_type: "image", size_bytes, width, height, llava_description}`
+- [ ] Tratar: arquivo não encontrado, tipo não suportado, Ollama offline para imagem — retornar erro claro
+
+#### app.py — função `preflight_dialog(preflight_data, persona_names)`
+- [ ] Criar função `preflight_dialog()` que recebe o JSON do `preflight.py` e renderiza um `st.form("preflight_confirm")`
+- [ ] **Para URL única:** exibir campos editáveis: título (`st.text_input`, pré-preenchido), duração formatada (read-only), persona (`st.selectbox`), notas/contexto (`st.text_area`, opcional), tags extras (`st.text_input`, opcional)
+- [ ] **Para playlist:** exibir `st.data_editor` com colunas: `✓ Selecionar` (checkbox), `Título`, `Duração`. Mostrar duração total dos items selecionados no rodapé. Campo notas global. Persona dropdown.
+- [ ] **Para PDF/TXT grande:** exibir preview do texto (primeiras linhas), número de seções estimado, `st.number_input("Páginas por seção", value=20, min_value=5, max_value=100)` (PDF) ou `st.number_input("Chars por seção (×1000)", ...)` (TXT). Persona dropdown + notas.
+- [ ] **Para imagem:** exibir a imagem via `st.image()`, mostrar a descrição LLaVA como `st.text_area("Descrição / contexto", value=llava_description)` — editável para que o usuário possa complementar ou corrigir. Persona dropdown.
+- [ ] Botões `"✅ Confirmar e Iniciar"` e `"❌ Cancelar"`. Cancelar retorna `{"confirmed": False}` sem criar nenhum batch.
+- [ ] Retornar:
+  ```python
+  {
+    "confirmed": True,
+    "title": "...",         # título editado pelo usuário
+    "notes": "...",         # contexto adicional (pode ser vazio)
+    "extra_tags": [...],    # tags adicionais (pode ser vazio)
+    "selected_items": [...],# para playlist: URLs selecionadas
+    "pages_per_section": 20 # para PDF
+  }
+  ```
+
+#### app.py — integrar pre-flight no fluxo de URL (aba Ensinar)
+- [ ] Após `intent_parser` retornar `action: teach` + URL: chamar `preflight.py --url <URL>` com `st.spinner("🔍 Analisando...")`
+- [ ] Chamar `preflight_dialog()` com os dados obtidos
+- [ ] Se `confirmed: False` → `st.info("Pipeline cancelado.")` + `st.stop()` — nenhum batch criado
+- [ ] Se playlist com items selecionados < total: passar `--url-list` ao `downloader.py` com apenas as URLs selecionadas
+- [ ] Metadados confirmados (título, notas, tags) são passados ao `formatter.py` via `--title`, `--notes`, `--extra-tags`
+
+#### app.py — integrar pre-flight no fluxo de arquivo (aba Ensinar)
+- [ ] Após receber arquivo(s) via `st.file_uploader`, antes de chamar `uploader.py`: chamar `preflight.py --file <path>` para cada arquivo com `st.spinner`
+- [ ] Chamar `preflight_dialog()` com os dados do preview
+- [ ] Se `confirmed: False` → cancelar sem criar batch, deletar temporários
+- [ ] Parâmetros ajustados pelo usuário (`pages_per_section`, título editado, notas) são passados ao `uploader.py` via CLI e ao `formatter.py` via `--title`, `--notes`, `--extra-tags`
+
+---
+
+### Tarefas de Teste
+
+- [ ] **Teste 1 — URL única:** pre-flight mostra título e duração corretos, confirmação inicia pipeline com o título do pre-flight
+- [ ] **Teste 2 — URL de playlist (5 itens):** pre-flight lista todos com checkboxes, usuário desmarca 2, pipeline processa apenas 3 URLs
+- [ ] **Teste 3 — URL com yt-dlp lento:** spinner aparece durante busca de metadados, UI não trava
+- [ ] **Teste 4 — Arquivo PDF pequeno:** preview do primeiro parágrafo visível, título dos metadados PDF pré-preenchido
+- [ ] **Teste 5 — Arquivo PDF livro (> 100 págs):** pre-flight mostra número de seções estimado (ex: "18 seções de 20 págs. cada"), usuário ajusta para 30 págs/seção → batch criado com número correto de itens
+- [ ] **Teste 6 — Imagem:** LLaVA roda no pre-flight, descrição aparece como `text_area` editável, usuário adiciona contexto antes de confirmar. Contexto extra aparece no `.md` final
+- [ ] **Teste 7 — Usuário edita o título:** título editado chega até o frontmatter YAML do `.md` gerado pelo formatter
+- [ ] **Teste 8 — Usuário cancela:** nenhum batch criado, nenhum arquivo processado, temporários deletados
+- [ ] **Teste 9 — Notas do usuário:** aparecem como seção `## Contexto do usuário` no markdown gerado e são indexadas junto com o conteúdo
+- [ ] **Teste 10 — URL inválida no pre-flight:** erro amigável antes de chegar no downloader
+
+---
+
+## FASE FINAL — Empacotamento e Distribuição
 
 **Objetivo:** Gerar um instalador Windows standalone para distribuição.
 
@@ -862,17 +1070,28 @@ searcher.py  ←── (ponto de verificação final do pipeline)
 
 (fase posterior) metadata/search/ingestor migram de `local_hash` para `ollama`
 
+preflight.py  ←── extrai metadados ANTES de qualquer download/upload (URLs e arquivos)
+       │
+       ▼
 intent_parser.py  ←── LLM na ENTRADA (interpreta linguagem natural do usuário)
        │
-       ├── action: teach  →  downloader → transcriber → metadata_analyzer → formatter → ingestor
+       ├── action: teach  →  [preflight] → downloader | uploader → transcriber → formatter → ingestor
        │
        └── action: ask    →  qa.py
                                   │
                                   ├── searcher.py  (recupera chunks relevantes)
                                   └── Ollama LLM   (gera resposta com personas/<nome>.md)
 
+uploader.py  ←── entrada alternativa (arquivos locais: mp3/txt/pdf/image)
+       ├── audio  → transcriber (Whisper) → formatter → ingestor
+       ├── txt    → _raw.txt direto → formatter → ingestor
+       ├── pdf    → PyMuPDF → N itens de batch → formatter → ingestor (por item)
+       └── image  → LLaVA (llava:7b) → _raw.txt → formatter → ingestor
+
 app.py (Streamlit — interface standalone)
-       ├── intent_parser.py  (aba Ensinar)
+       ├── intent_parser.py  (aba Ensinar — via URL)
+       ├── uploader.py       (aba Ensinar — via arquivo local)
+       ├── preflight.py      (aba Ensinar — confirmação antes de qualquer pipeline)
        ├── qa.py             (aba Perguntar)
        └── batch_manager     (aba Memórias)
 ```
@@ -898,4 +1117,6 @@ app.py (Streamlit — interface standalone)
 | 10 | Validação final | ⬜ Pendente |
 | 11 | Integração Ollama | ✅ Concluída |
 | 12 | App Standalone (Streamlit) | ✅ Concluída |
-| 13 | Empacotamento e Distribuição | ⬜ Pendente |
+| 13 | `uploader.py` — Upload de Arquivos Locais | ⬜ Pendente |
+| 14 | `preflight.py` — Confirmação Contextual | ⬜ Pendente |
+| Final | Empacotamento e Distribuição | ⬜ Pendente |

@@ -128,8 +128,18 @@ def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> 
     Executa uma ferramenta Python com streaming de stderr em tempo real.
     Atualiza `progress_placeholder` (st.empty) com cada linha de progresso.
     Retorna o JSON parseado do stdout.
+
+    Fixes vs versão anterior:
+    - stdout lido em thread concorrente (evita bloqueio por handles herdados no Windows)
+    - stderr lido em chunks com split em \\r e \\n (tqdm usa \\r no Windows sem TTY)
+    - logging de CMD e returncode igual ao run_tool
     """
+    import re as _re
+    import time
+
     cmd = [sys.executable] + [str(a) for a in args]
+    print(f"[run_tool_streaming] CMD: {' '.join(cmd)}", file=sys.stderr)
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -142,21 +152,46 @@ def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> 
         return {"error": str(exc), "step": "app"}
 
     stderr_q: queue.Queue[str] = queue.Queue()
+    stdout_buf: list[str] = []
+    stdout_done = threading.Event()
 
     def _read_stderr() -> None:
-        for line in proc.stderr:
-            stderr_q.put(line.rstrip())
-        proc.stderr.close()
+        # Lê em chunks e divide em \r ou \n — tqdm usa \r no Windows sem TTY
+        buf = ""
+        try:
+            for chunk in iter(lambda: proc.stderr.read(256), ""):
+                buf += chunk
+                parts = _re.split(r"[\r\n]", buf)
+                buf = parts[-1]  # parte incompleta da última linha
+                for line in parts[:-1]:
+                    if line.strip():
+                        stderr_q.put(line)
+            if buf.strip():
+                stderr_q.put(buf)
+        except Exception:
+            pass
+
+    def _read_stdout() -> None:
+        # Lê todo o stdout em background — nunca bloqueia a thread principal
+        try:
+            data = proc.stdout.read()
+            stdout_buf.append(data)
+        except Exception:
+            pass
+        finally:
+            stdout_done.set()
 
     stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+    stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
     stderr_thread.start()
+    stdout_thread.start()
 
-    import time
     start = time.time()
 
     while proc.poll() is None:
         if time.time() - start > timeout:
             proc.kill()
+            stdout_done.wait(timeout=3)
             return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
 
         # Drena a fila e mostra a última linha relevante
@@ -183,18 +218,27 @@ def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> 
 
         time.sleep(0.3)
 
+    # Processo principal saiu. Aguarda a thread de stdout finalizar (até 15s).
+    # O timeout cobre o caso em que subprocessos filhos (ex: workers do PyTorch no
+    # Windows) herdaram o handle do pipe e ainda não fecharam — o que bloquearia
+    # proc.stdout.read() se chamado diretamente na thread principal.
+    stdout_done.wait(timeout=15)
     stderr_thread.join(timeout=2)
 
-    stdout_data = proc.stdout.read().strip()
+    stdout_data = "".join(stdout_buf).strip()
+    print(
+        f"[run_tool_streaming] returncode={proc.returncode}, stdout[:200]={stdout_data[:200]}",
+        file=sys.stderr,
+    )
+
     if not stdout_data:
         return {"error": "Sem saída da ferramenta.", "step": "app"}
 
     start_brace = stdout_data.find("{")
     if start_brace < 0:
         return {"error": f"Nenhum JSON na saída: {stdout_data[:200]}", "step": "app"}
-    stdout_data = stdout_data[start_brace:]
     try:
-        return json.loads(stdout_data)
+        return json.loads(stdout_data[start_brace:])
     except json.JSONDecodeError as exc:
         return {"error": f"Resposta inesperada da ferramenta: {exc}", "step": "app"}
 

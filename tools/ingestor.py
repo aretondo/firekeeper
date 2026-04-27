@@ -131,8 +131,10 @@ def embed_texts(texts: list[str], cfg: dict[str, Any]) -> list[list[float]]:
             log_stderr(f"gerando embeddings com ollama ({cfg['ollama_embed_model']})")
             return _ollama_embed(texts, cfg["ollama_embed_model"], cfg["ollama_base_url"])
         except Exception as exc:
-            log_stderr(f"ollama embed falhou ({exc}), usando local_hash")
-            return _local_hash_embed(texts)
+            emit_error(
+                f"Ollama indisponível para embeddings: {exc}. "
+                "Verifique se o Ollama está instalado e rodando (ollama serve)."
+            )
     return _local_hash_embed(texts)
 
 
