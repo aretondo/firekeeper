@@ -806,6 +806,31 @@ with st.status("Processando...") as status:
 
 ---
 
+## MELHORIAS PRÉ-FASE 13 — Correções e Aprimoramentos
+
+> Identificadas durante a preparação para a Fase 13. Implementadas antes de qualquer novo recurso.
+
+### M1 — `.gitignore`: adicionar `data/markdown/`
+- [x] Adicionar `data/markdown/` ao `.gitignore` para evitar commit acidental de arquivos gerados.
+
+### M2 — `app.py`: loop de formatter e ingestor por item do batch
+- [x] Transformar chamada única ao `formatter.py` em loop que itera sobre todos os `items_count` itens do batch, passando `--item-index N` para cada um.
+- [x] Integrar indexação (`ingestor.py`) dentro do mesmo loop, por item.
+- [x] Acumular `total_chunks` e `fmt_ok` para relatório final. Pipeline não aborta na falha de um item isolado (usa `st.warning`).
+
+### M3 — `batch_manager.py`: adicionar `"format"` ao `DEFAULT_ITEM_TASKS`
+- [x] Adicionar `"format": "pending"` ao `DEFAULT_ITEM_TASKS` entre `transcribe` e `chunk`.
+- [x] Leitura de `source_type` em `read_batch_item` no formatter (default `"url"` para retrocompatibilidade).
+
+### M4 — `formatter.py`: prompt condicional + args CLI de override
+- [x] Separar prompt em `_METADATA_SYSTEM_PROMPT_AUDIO` e `_METADATA_SYSTEM_PROMPT_TEXT`.
+- [x] `_extract_metadata_llm` recebe `source_type`; usa prompt TEXT para `text_file`, `pdf_file`, `image_file`.
+- [x] `read_batch_item` retorna campo `source_type` do manifest.
+- [x] `build_markdown` aceita `notes: str = ""` — se preenchido, adiciona seção `## Contexto do usuário` no markdown.
+- [x] Args CLI novos: `--title` (sobrescreve título do batch), `--notes` (contexto extra do usuário), `--extra-tags` (tags adicionais, merged deduplicado com LLM tags).
+
+---
+
 ## FASE 13 — `tools/uploader.py` — Upload de Arquivos Locais
 
 **Objetivo:** Permitir que o usuário treine uma persona a partir de arquivos locais (MP3, WAV, TXT, PDF, imagens) além de URLs. O uploader normaliza qualquer entrada para o formato que o pipeline já entende — cria um batch manifest e escreve o `_raw.txt` no lugar certo — sem alterar `formatter.py` nem `ingestor.py`.

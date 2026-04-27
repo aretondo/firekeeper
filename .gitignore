@@ -3,6 +3,7 @@ venv/
 .env
 data/batches/
 data/raw/
+data/markdown/
 data/index/
 __pycache__/
 *.pyc

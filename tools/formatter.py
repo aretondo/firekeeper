@@ -87,7 +87,7 @@ def load_config() -> dict[str, Any]:
 # Metadata extraction via LLM
 # ---------------------------------------------------------------------------
 
-_METADATA_SYSTEM_PROMPT = """Você é um assistente que analisa transcrições de áudio espiritual/religioso.
+_METADATA_SYSTEM_PROMPT_AUDIO = """Você é um assistente que analisa transcrições de áudio espiritual/religioso.
 Dado um trecho de transcrição, extraia as seguintes informações em JSON válido:
 - tags: lista de 3 a 7 palavras-chave em snake_case (ex: mediunidade, formacao_moral, caridade)
 - summary: resumo em 1-2 frases em português descrevendo o tema principal
@@ -96,8 +96,17 @@ Dado um trecho de transcrição, extraia as seguintes informações em JSON vál
 Responda APENAS com JSON, sem texto adicional. Exemplo:
 {"tags": ["mediunidade", "formacao_moral"], "summary": "Reunião sobre...", "speaker_tone": "didático"}"""
 
+_METADATA_SYSTEM_PROMPT_TEXT = """Você é um assistente que analisa textos espirituais, filosóficos ou doutrinários.
+Dado um trecho de texto (pode ser capítulo de livro, artigo ou documento), extraia as seguintes informações em JSON válido:
+- tags: lista de 3 a 7 palavras-chave em snake_case (ex: caridade, lei_divina, reencarnacao, evangelho)
+- summary: resumo em 1-2 frases em português descrevendo o tema central do trecho
+- speaker_tone: estilo do texto (ex: doutrinário, filosófico, narrativo, reflexivo, instrutivo)
 
-def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any]) -> dict[str, Any]:
+Responda APENAS com JSON, sem texto adicional. Exemplo:
+{"tags": ["caridade", "lei_divina"], "summary": "Capítulo sobre a lei do amor e suas implicações...", "speaker_tone": "doutrinário"}"""
+
+
+def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any], source_type: str = "audio") -> dict[str, Any]:
     """Extract tags/summary/tone using Ollama LLM."""
     try:
         import ollama as ollama_sdk
@@ -107,12 +116,17 @@ def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any]) -> dict[str, An
     # Use first ~3000 chars as sample (enough context, fast response)
     sample = text_sample[:3000].strip()
 
-    log_stderr(f"chamando ollama ({cfg['ollama_metadata_model']}) para extração de metadata")
+    # Choose prompt based on content origin
+    is_text_doc = source_type in {"text_file", "pdf_file", "image_file"}
+    system_prompt = _METADATA_SYSTEM_PROMPT_TEXT if is_text_doc else _METADATA_SYSTEM_PROMPT_AUDIO
+    user_label = "Texto" if is_text_doc else "Transcrição"
+
+    log_stderr(f"chamando ollama ({cfg['ollama_metadata_model']}) para extração de metadata (source_type={source_type})")
     resp = ollama_sdk.chat(
         model=cfg["ollama_metadata_model"],
         messages=[
-            {"role": "system", "content": _METADATA_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Transcrição:\n{sample}"},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"{user_label}:\n{sample}"},
         ],
         format="json",
         options={"temperature": 0},
@@ -153,10 +167,10 @@ def _extract_metadata_heuristic(title: str, source_url: str) -> dict[str, Any]:
     }
 
 
-def extract_metadata(text: str, title: str, source_url: str, cfg: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def extract_metadata(text: str, title: str, source_url: str, cfg: dict[str, Any], source_type: str = "audio") -> tuple[dict[str, Any], str]:
     """Returns (metadata_dict, source) where source is 'llm' or 'heuristic'."""
     try:
-        meta = _extract_metadata_llm(text, cfg)
+        meta = _extract_metadata_llm(text, cfg, source_type=source_type)
         return meta, "llm"
     except Exception as exc:
         log_stderr(f"ollama metadata falhou ({exc}), usando heurística")
@@ -196,6 +210,7 @@ def read_batch_item(batch_id: str, item_index: int, persona: str, cfg: dict[str,
         "title": item.get("title", ""),
         "slug": item.get("slug", ""),
         "url": item.get("url", ""),
+        "source_type": item.get("source_type", "url"),
         "created": batch.get("created", str(date.today())),
         "raw_file": Path(raw_file),
     }
@@ -212,7 +227,7 @@ def _yaml_str(value: str) -> str:
     return value if value else "''"
 
 
-def build_markdown(item_data: dict[str, Any], meta: dict[str, Any], content: str, doc_id: str) -> str:
+def build_markdown(item_data: dict[str, Any], meta: dict[str, Any], content: str, doc_id: str, notes: str = "") -> str:
     content_hash = hashlib.sha256(content.encode()).hexdigest()
     tags_yaml = "\n".join(f"  - {t}" for t in meta["tags"])
 
@@ -236,6 +251,8 @@ def build_markdown(item_data: dict[str, Any], meta: dict[str, Any], content: str
         "",
         content,
     ]
+    if notes:
+        lines += ["", "## Contexto do usuário", "", notes]
     return "\n".join(lines)
 
 
@@ -246,6 +263,10 @@ def build_markdown(item_data: dict[str, Any], meta: dict[str, Any], content: str
 def format_document(batch_id: str, item_index: int, persona: str, cfg: dict[str, Any]) -> dict[str, Any]:
     # 1. Read batch item
     item_data = read_batch_item(batch_id, item_index, persona, cfg)
+
+    # Apply CLI overrides (pre-flight confirmations from app.py)
+    if cfg.get("title_override"):
+        item_data["title"] = cfg["title_override"]
 
     raw_file = item_data["raw_file"]
     if not raw_file.is_absolute():
@@ -258,14 +279,24 @@ def format_document(batch_id: str, item_index: int, persona: str, cfg: dict[str,
     if not content:
         emit_error("Arquivo de transcrição está vazio.")
 
-    # 2. Extract metadata via LLM
-    meta, meta_source = extract_metadata(content, item_data["title"], item_data["url"], cfg)
+    # 2. Extract metadata via LLM (prompt varia por source_type)
+    meta, meta_source = extract_metadata(
+        content, item_data["title"], item_data["url"], cfg,
+        source_type=item_data.get("source_type", "url"),
+    )
+
+    # Merge extra_tags from CLI into LLM tags (deduplicated)
+    extra_tags = cfg.get("extra_tags", [])
+    if extra_tags:
+        existing = set(meta["tags"])
+        meta["tags"] = meta["tags"] + [t for t in extra_tags if t not in existing]
 
     # 3. Generate doc_id (stable: based on batch+slug)
     doc_id = "doc_" + hashlib.sha256(f"{persona}_{batch_id}_{item_data['slug']}".encode()).hexdigest()[:24]
 
     # 4. Build markdown
-    md_content = build_markdown(item_data, meta, content, doc_id)
+    notes = cfg.get("notes", "")
+    md_content = build_markdown(item_data, meta, content, doc_id, notes=notes)
 
     # 5. Write file
     out_dir = cfg["data_dir"] / "markdown" / persona
@@ -321,12 +352,19 @@ Exemplos:
     parser.add_argument("--batch-id", required=True, help="Batch ID (ex: 20260423_154546)")
     parser.add_argument("--item-index", type=int, default=0, help="Índice do item no batch (padrão: 0)")
     parser.add_argument("--persona", required=True, help="Nome da persona")
+    parser.add_argument("--title", default="", help="Sobrescreve o título extraído do batch (pre-flight override)")
+    parser.add_argument("--notes", default="", help="Contexto extra do usuário, inserido como seção no markdown")
+    parser.add_argument("--extra-tags", default="", help="Tags adicionais separadas por vírgula (complementam as da LLM)")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     cfg = load_config()
+    # Inject CLI overrides into cfg so format_document can use them
+    cfg["title_override"] = args.title.strip()
+    cfg["notes"] = args.notes.strip()
+    cfg["extra_tags"] = [t.strip() for t in args.extra_tags.split(",") if t.strip()]
     result = format_document(args.batch_id, args.item_index, args.persona, cfg)
     emit(result)
 

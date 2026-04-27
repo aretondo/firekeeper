@@ -483,51 +483,58 @@ with tab_ensinar:
 
                     st.write(f"✅ Transcrição concluída ({transcribed}/{items_count} arquivo(s))")
 
-                    # ── Passo 4: Formatação ────────────────────────────────────
-                    pipeline_status.update(label="📝 Gerando documento...")
-                    st.write("📝 Formatando documento com metadados...")
+                    # ── Passo 4: Formatação + Indexação (por item) ────────────
+                    pipeline_status.update(label="📝 Gerando documentos e indexando...")
+                    st.write("📝 Formatando e indexando cada item do batch...")
 
-                    fmt = run_tool(
-                        str(TOOLS_DIR / "formatter.py"),
-                        "--batch-id", batch_id,
-                        "--persona", persona,
-                        timeout=120,
-                    )
+                    total_chunks = 0
+                    fmt_ok = 0
+                    for idx in range(items_count):
+                        fmt = run_tool(
+                            str(TOOLS_DIR / "formatter.py"),
+                            "--batch-id", batch_id,
+                            "--item-index", str(idx),
+                            "--persona", persona,
+                            timeout=120,
+                        )
 
-                    if is_error(fmt):
-                        pipeline_status.update(label="❌ Falha na formatação.", state="error")
-                        st.error(fmt["error"])
+                        if is_error(fmt):
+                            st.warning(f"⚠️ Formatação falhou para item {idx}: {fmt['error']}")
+                            continue
+
+                        md_file = fmt.get("file", "")
+                        st.write(f"✅ [{idx+1}/{items_count}] Documento gerado: `{md_file}`")
+
+                        if not md_file:
+                            st.warning(f"⚠️ Formatter não retornou caminho .md para item {idx}, pulando indexação.")
+                            continue
+
+                        # ── Indexação deste item ──────────────────────────────
+                        ing = run_tool(
+                            str(TOOLS_DIR / "ingestor.py"),
+                            "--file", md_file,
+                            "--collection", persona,
+                            timeout=120,
+                        )
+
+                        if is_error(ing):
+                            st.warning(f"⚠️ Indexação falhou para item {idx}: {ing['error']}")
+                            continue
+
+                        chunks = ing.get("chunks_inserted", 0)
+                        total_chunks += chunks
+                        fmt_ok += 1
+                        st.write(f"   🧩 {chunks} fragmento(s) indexado(s)")
+
+                    if fmt_ok == 0:
+                        pipeline_status.update(label="❌ Falha em todos os itens.", state="error")
+                        st.error("Nenhum item foi formatado/indexado com sucesso.")
                         st.stop()
 
-                    md_file = fmt.get("file", "")
-                    st.write(f"✅ Documento gerado: `{md_file}`")
-
-                    # ── Passo 5: Indexação ─────────────────────────────────────
-                    pipeline_status.update(label="🧩 Indexando na memória...")
-                    st.write("🧩 Indexando fragmentos na memória (ChromaDB)...")
-
-                    if not md_file:
-                        pipeline_status.update(label="❌ Caminho do .md não retornado.", state="error")
-                        st.error("O formatter não retornou o caminho do arquivo .md.")
-                        st.stop()
-
-                    ing = run_tool(
-                        str(TOOLS_DIR / "ingestor.py"),
-                        "--file", md_file,
-                        "--collection", persona,
-                        timeout=120,
-                    )
-
-                    if is_error(ing):
-                        pipeline_status.update(label="❌ Falha na indexação.", state="error")
-                        st.error(ing["error"])
-                        st.stop()
-
-                    chunks = ing.get("chunks_inserted", 0)
-                    st.write(f"✅ {chunks} fragmento(s) indexado(s) na memória de **{persona}**")
+                    st.write(f"✅ {fmt_ok}/{items_count} item(s) indexado(s) — {total_chunks} fragmento(s) total na memória de **{persona}**")
 
                     pipeline_status.update(
-                        label=f"✅ Concluído! {chunks} fragmento(s) na memória de {persona}.",
+                        label=f"✅ Concluído! {total_chunks} fragmento(s) na memória de {persona}.",
                         state="complete",
                     )
             finally:

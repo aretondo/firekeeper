@@ -21,6 +21,7 @@ load_dotenv()
 DEFAULT_ITEM_TASKS = {
     "download": "pending",
     "transcribe": "pending",
+    "format": "pending",
     "chunk": "pending",
     "embed": "pending",
 }
