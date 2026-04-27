@@ -355,6 +355,19 @@ with tab_ensinar:
         "Ex: _\"Guarda esse áudio na memória do Romano: https://...\"_"
     )
 
+    # --- Upload local de arquivos (Fase 13) ---
+    st.markdown("""
+    <div style='margin-bottom: 0.5em;'></div>
+    """, unsafe_allow_html=True)
+    uploaded_files = st.file_uploader(
+        "Ou envie arquivos locais para treinar a persona (áudio, texto, PDF, imagem)",
+        type=["mp3", "wav", "m4a", "aac", "ogg", "txt", "pdf", "jpg", "jpeg", "png", "webp", "gif"],
+        accept_multiple_files=True,
+        key="uploader_files",
+    )
+    if uploaded_files:
+        st.info("Após o upload, selecione a persona e clique em 'Executar' para processar.")
+
     command = st.text_area(
         "Comando",
         placeholder="Guarda esse áudio na memória do Romano: https://soundcloud.com/...",
