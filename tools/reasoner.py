@@ -35,8 +35,8 @@ from dotenv import load_dotenv
 
 STEP_NAME = "reasoner"
 MAX_STEPS = 5          # máximo de ciclos reason→act
-MAX_CHUNKS_PER_STEP = 4  # chunks por busca para não explodir o contexto
-MAX_CONTEXT_CHARS = 6000  # trunca contexto acumulado se ficar muito grande
+MAX_CHUNKS_PER_STEP = 8  # chunks por busca (aumentado para recuperar mais contexto)
+MAX_CONTEXT_CHARS = 16000  # aumentado para comportar chunks maiores (1200 chars) × mais chunks
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +126,15 @@ def _format_chunks(chunks: list[dict[str, Any]], step_label: str) -> str:
     parts = []
     for i, c in enumerate(chunks, 1):
         title = c.get("title", "")
-        text = c.get("text", "").strip()[:600]
-        parts.append(f"[{step_label} / Trecho {i} — {title}]\n{text}")
+        source_url = c.get("source_url", "")
+        text = c.get("text", "").strip()[:1200]
+        # Atribuição explícita: o texto pode estar em 1ª pessoa — o LLM precisa saber de quem é
+        header = f"[{step_label} / Trecho {i}]"
+        attribution = f'Fonte: "{title}"'
+        if source_url:
+            attribution += f" ({source_url})"
+        attribution += "\nATENÇÃO: o texto abaixo é uma fala/escrita da pessoa identificada no título acima. Pronomes em 1ª pessoa ('eu', 'minha', 'a gente') referem-se a essa pessoa."
+        parts.append(f"{header}\n{attribution}\n\n{text}")
     return "\n\n".join(parts)
 
 
@@ -146,6 +153,11 @@ Instruções:
 - Raciocine passo a passo. Se precisar de mais contexto, peça uma busca.
 - Quando tiver contexto suficiente, formule a resposta final.
 - Responda APENAS com JSON válido, sem markdown, sem texto fora do JSON.
+
+IMPORTANTE — Interpretação dos trechos de contexto:
+- Cada trecho começa com 'Fonte: "<título>"' — essa é a pessoa ou documento de onde vem o texto
+- Se o texto usa 1ª pessoa ('eu', 'minha', 'a gente'), o falante é a pessoa do título
+- Ex: se o título é 'Ana Estela Haddad - Inovação...' e o texto diz 'eu me tornei professora titular', significa que ANA ESTELA HADDAD diz isso
 
 REGRAS CRÍTICAS PARA BUSCAS:
 - Use queries CURTAS e DIRETAS (2-5 palavras no máximo)
@@ -248,7 +260,8 @@ def _force_answer(
         {
             "role": "user",
             "content": (
-                f"Com base nos trechos abaixo, responda à pergunta de forma completa.\n\n"
+                f"Com base nos trechos abaixo, responda à pergunta de forma completa.\n"
+                f"IMPORTANTE: os trechos podem estar em 1ª pessoa — nesse caso, o falante é a pessoa identificada no cabeçalho 'Fonte:' de cada trecho.\n\n"
                 f"--- CONTEXTO ---\n{context_block}\n--- FIM ---\n\n"
                 f"Pergunta: {question}"
             ),
