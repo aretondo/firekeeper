@@ -67,6 +67,11 @@ _DEFAULTS: dict = {
     "memory_context": {},
     # Sinaliza que o usuário quer interromper a próxima operação
     "stop_requested": False,
+    # Modais
+    "show_memories_modal": False,
+    "show_batches_modal": False,
+    # Reprocess action disparado pelo modal de batches
+    "_batch_reprocess": None,
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -243,6 +248,108 @@ def collect_batch_screenshots(batch_id: str, persona: str, max_images: int = 6) 
         key=lambda p: p,
     )
     return imgs[:max_images]
+
+
+# ---------------------------------------------------------------------------
+# Helpers de memória e batch (usados pelos modais)
+# ---------------------------------------------------------------------------
+
+
+def read_persona_docs(persona: str) -> list[dict]:
+    """Lê metadados de todos os .md de memória da persona."""
+    import frontmatter as _fm
+    md_dir = DATA_DIR / "markdown" / persona
+    if not md_dir.exists():
+        return []
+    docs = []
+    for f in sorted(md_dir.glob("*.md")):
+        try:
+            post = _fm.load(str(f))
+            meta = dict(post.metadata)
+            meta["_file"] = str(f)
+            meta["_content_len"] = len(post.content or "")
+            docs.append(meta)
+        except Exception:
+            continue
+    return docs
+
+
+def delete_doc_from_memory(persona: str, doc_id: str, md_file: str) -> dict:
+    """Deleta um documento específico do ChromaDB e remove o arquivo .md."""
+    try:
+        import chromadb
+        from dotenv import load_dotenv as _ldotenv
+        _ldotenv(ROOT / ".env", override=True)
+        chromadb_path = ROOT / _os.getenv("CHROMADB_PATH", "data/index")
+        client = chromadb.PersistentClient(path=str(chromadb_path))
+        collection = client.get_collection(name=persona)
+        result = collection.get(where={"doc_id": doc_id}, include=[])
+        ids = result.get("ids", [])
+        if ids:
+            collection.delete(ids=ids)
+        md_path = Path(md_file)
+        if md_path.exists():
+            md_path.unlink()
+        return {"deleted_chunks": len(ids), "ok": True}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def process_specific_items(
+    batch_id: str, persona: str, indices: list[int], pipeline_status
+) -> dict:
+    """Roda o pipeline (format → interpret → ingest) para um subset de itens do batch."""
+    try:
+        from tools.batch_manager import AppConfig as BMConfig, load_batch
+        batch = load_batch(batch_id, persona, BMConfig())
+    except Exception as exc:
+        return {"error": str(exc), "step": "app"}
+
+    items = batch.get("items", [])
+    total_chunks = 0
+    ok = 0
+
+    for idx in indices:
+        if idx < 0 or idx >= len(items):
+            continue
+        item = items[idx]
+        pipeline_status.update(label=f"📝 Formatando item {idx}...")
+        fmt = run_tool(
+            str(TOOLS_DIR / "formatter.py"),
+            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
+            timeout=120,
+        )
+        if is_error(fmt):
+            st.warning(f"⚠️ Formatter falhou (item {idx}): {fmt['error']}")
+            continue
+        md_file = fmt.get("file", "")
+        if not md_file:
+            continue
+
+        pipeline_status.update(label=f"🧠 Interpretando item {idx}...")
+        itp = run_tool(
+            str(TOOLS_DIR / "interpreter.py"),
+            "--file", md_file,
+            timeout=600,
+        )
+        if is_error(itp):
+            st.warning(f"⚠️ Interpretação falhou (item {idx}): {itp.get('error', '?')} — indexando só o original")
+
+        pipeline_status.update(label=f"🧩 Indexando item {idx}...")
+        ing = run_tool(
+            str(TOOLS_DIR / "ingestor.py"),
+            "--file", md_file, "--collection", persona,
+            timeout=240,
+        )
+        if is_error(ing):
+            st.warning(f"⚠️ Indexação falhou (item {idx}): {ing['error']}")
+            continue
+        total_chunks += ing.get("chunks_inserted", 0)
+        ok += 1
+
+    if ok == 0:
+        return {"error": "Nenhum item processado com sucesso.", "step": "batch_reprocess"}
+    return {"chunks_inserted": total_chunks, "items_indexed": ok, "batch_id": batch_id}
 
 
 def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
@@ -512,6 +619,247 @@ def _do_lobotomize(pending: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Modais (st.dialog)
+# ---------------------------------------------------------------------------
+
+_TASK_ICONS = {
+    "done": "✅",
+    "skipped": "⏭️",
+    "pending": "⏳",
+    "error": "❌",
+    "processing": "🔄",
+}
+_TASK_LABELS = {
+    "download": "DL",
+    "transcribe": "TR",
+    "format": "FMT",
+    "interpret": "INT",
+    "chunk": "CHK",
+    "embed": "EMB",
+}
+
+
+@st.dialog("🧠 Memórias", width="large")
+def memories_modal(persona: str) -> None:
+    """Modal com gerenciamento de documentos da memória da persona."""
+    st.markdown(f"Persona: **{persona}**")
+
+    docs = read_persona_docs(persona)
+    if not docs:
+        st.info("Nenhum documento armazenado nesta persona.")
+        return
+
+    search = st.text_input("🔍 Filtrar", placeholder="Pesquise por título, tag ou assunto…", key="mem_search")
+
+    if search:
+        q = search.lower()
+        docs = [
+            d for d in docs
+            if q in d.get("title", "").lower()
+            or q in " ".join(d.get("tags", [])).lower()
+            or q in (d.get("summary") or "").lower()
+        ]
+
+    # Agrupa por primeiro tag (categoria)
+    categories: dict[str, list] = {}
+    for doc in docs:
+        tags = doc.get("tags") or []
+        cat = str(tags[0]).replace("_", " ").title() if tags else "Sem categoria"
+        categories.setdefault(cat, []).append(doc)
+
+    st.caption(f"**{len(docs)}** documento(s) · **{len(categories)}** categoria(s)")
+
+    if not docs:
+        st.info("Nenhum resultado para o filtro.")
+        return
+
+    for cat, cat_docs in sorted(categories.items()):
+        with st.expander(f"🏷️ **{cat}** — {len(cat_docs)} doc(s)", expanded=True):
+            for doc in cat_docs:
+                doc_id = doc.get("id", "")
+                title = doc.get("title") or Path(doc["_file"]).stem
+                md_file = doc["_file"]
+
+                c_info, c_del = st.columns([10, 1])
+                with c_info:
+                    st.markdown(f"**{title}**")
+                    if doc.get("summary"):
+                        st.caption(doc["summary"][:250])
+                    tags_list = doc.get("tags") or []
+                    meta_parts = []
+                    if tags_list:
+                        meta_parts.append("🏷️ " + " · ".join(str(t) for t in tags_list[:8]))
+                    created = (doc.get("created") or doc.get("date_ingested") or "")[:10]
+                    if created:
+                        meta_parts.append(f"📅 {created}")
+                    if doc.get("source_url"):
+                        meta_parts.append(f"[🔗 Fonte]({doc['source_url']})")
+                    if meta_parts:
+                        st.caption("  ·  ".join(meta_parts[:3]))
+                with c_del:
+                    btn_key = f"del__{doc_id or Path(md_file).stem}"
+                    if st.button("🗑️", key=btn_key, help=f"Excluir '{title}' da memória"):
+                        if doc_id:
+                            res = delete_doc_from_memory(persona, doc_id, md_file)
+                        else:
+                            # Fallback: usa lobotomizer com título exato
+                            res = run_tool(
+                                str(TOOLS_DIR / "lobotomizer.py"),
+                                "--persona", persona, "--query", title, "--confirm",
+                                timeout=60,
+                            )
+                        if res.get("error"):
+                            st.error(res["error"])
+                        else:
+                            n = res.get("deleted_chunks", 0) or res.get("deleted_chunks", 0)
+                            st.success(f"Removido ({n} chunk(s))")
+                            st.rerun()
+
+                st.divider()
+
+
+@st.dialog("📦 Controle de Batches", width="large")
+def batches_modal(persona: str) -> None:
+    """Modal de controle e reprocessamento de batches."""
+    from tools.batch_manager import AppConfig as BMConfig, load_batch, list_batches
+
+    bm_cfg = BMConfig()
+    batch_ids = list_batches(persona, bm_cfg)
+
+    if not batch_ids:
+        st.info(f"Nenhum batch encontrado para **{persona}**.")
+        return
+
+    st.markdown(f"Persona: **{persona}** · **{len(batch_ids)}** batch(es)")
+    st.caption("Selecione um batch para ver detalhes e reprocessar itens com falha.")
+
+    # Mostra do mais recente para o mais antigo
+    for bid in batch_ids:
+        try:
+            batch = load_batch(bid, persona, bm_cfg)
+        except Exception:
+            continue
+
+        items = batch.get("items", [])
+        created = (batch.get("created") or "")[:16]
+        source = str(batch.get("source_url") or "")
+        source_short = source.split("/")[-1][:50] if source else "—"
+
+        # Conta status de tarefas (ex: itens com qualquer task pending)
+        pending_items = [
+            it for it in items
+            if any(
+                v == "pending"
+                for k, v in (it.get("tasks") or {}).items()
+                if k not in ("download", "transcribe")
+            )
+        ]
+        all_ok = len(pending_items) == 0
+
+        badge = "✅ completo" if all_ok else f"⏳ {len(pending_items)} item(s) pendente(s)"
+        header = f"**{bid}** — {created} — {source_short} — {badge}"
+
+        with st.expander(header, expanded=not all_ok):
+            # Botões de ação no topo do expander
+            bc1, bc2, bc3 = st.columns([2, 2, 4])
+            with bc1:
+                if st.button("▶️ Reprocessar tudo", key=f"rp_all_{bid}",
+                             help="Roda format → interpret → ingest para todos os itens"):
+                    all_indices = [it.get("index", i) for i, it in enumerate(items)]
+                    st.session_state["_batch_reprocess"] = {
+                        "batch_id": bid, "persona": persona,
+                        "indices": all_indices, "label": f"Tudo ({len(all_indices)} itens)",
+                    }
+                    st.session_state.show_batches_modal = False
+                    st.rerun()
+            with bc2:
+                if pending_items:
+                    pend_indices = [it.get("index", i) for i, it in enumerate(pending_items)]
+                    if st.button(f"▶️ Só pendentes ({len(pend_indices)})", key=f"rp_pend_{bid}",
+                                 help="Roda apenas itens com tarefas incompletas"):
+                        st.session_state["_batch_reprocess"] = {
+                            "batch_id": bid, "persona": persona,
+                            "indices": pend_indices,
+                            "label": f"Pendentes ({len(pend_indices)} itens)",
+                        }
+                        st.session_state.show_batches_modal = False
+                        st.rerun()
+
+            st.divider()
+
+            # Lista de itens
+            for it in items:
+                idx = it.get("index", 0)
+                title = it.get("title", f"Item {idx}")
+                tasks = it.get("tasks") or {}
+                outputs = it.get("tool_outputs") or {}
+
+                # Linha: título + badges de tasks
+                t_col, a_col = st.columns([7, 2])
+                with t_col:
+                    st.markdown(f"**[{idx}]** {title}")
+
+                    # Pipeline de tasks como badges coloridas
+                    task_badges = []
+                    for task_key in ("download", "transcribe", "format", "interpret", "chunk", "embed"):
+                        status = tasks.get(task_key, "pending")
+                        icon = _TASK_ICONS.get(status, "❓")
+                        label = _TASK_LABELS.get(task_key, task_key)
+                        task_badges.append(f"{icon}`{label}`")
+                    st.caption("  ".join(task_badges))
+
+                with a_col:
+                    has_pending = any(
+                        v == "pending"
+                        for k, v in tasks.items()
+                        if k not in ("download", "transcribe")
+                    )
+                    if has_pending:
+                        if st.button(f"▶️", key=f"rp_item_{bid}_{idx}",
+                                     help=f"Reprocessar item {idx}"):
+                            st.session_state["_batch_reprocess"] = {
+                                "batch_id": bid, "persona": persona,
+                                "indices": [idx],
+                                "label": f"Item {idx}: {title[:40]}",
+                            }
+                            st.session_state.show_batches_modal = False
+                            st.rerun()
+
+                # Preview de arquivos fonte em colunas
+                src_files: list[tuple[str, str]] = []
+                if outputs.get("upload", {}).get("source_file"):
+                    src_files.append(("📄 Fonte", str(outputs["upload"]["source_file"])))
+                if outputs.get("upload", {}).get("copied_file"):
+                    src_files.append(("📂 Cópia raw", str(outputs["upload"]["copied_file"])))
+                if outputs.get("transcribe", {}).get("raw_file"):
+                    src_files.append(("📝 Transcrição", str(outputs["transcribe"]["raw_file"])))
+                if outputs.get("format", {}).get("markdown_file"):
+                    src_files.append(("📋 Markdown", str(outputs["format"]["markdown_file"])))
+
+                if src_files:
+                    file_cols = st.columns(len(src_files))
+                    for col, (lbl, path) in zip(file_cols, src_files):
+                        with col:
+                            p = Path(path)
+                            exists = p.exists()
+                            display = p.name
+                            st.caption(f"**{lbl}**")
+                            if exists:
+                                st.code(display, language=None)
+                                # Preview do conteúdo texto
+                                if p.suffix in {".txt", ".md"} and p.stat().st_size < 50_000:
+                                    with st.expander("👁️ Preview", expanded=False):
+                                        try:
+                                            st.text(p.read_text(encoding="utf-8", errors="ignore")[:800])
+                                        except Exception:
+                                            st.caption("(erro ao ler)")
+                            else:
+                                st.caption(f"~~{display}~~ _(não encontrado)_")
+
+                st.divider()
+
+
+# ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
@@ -575,58 +923,35 @@ with st.sidebar:
 
     st.divider()
 
-    with st.expander("🧠 Memórias", expanded=False):
-        if not persona_names:
-            st.info("Nenhuma persona.")
-        else:
-            try:
-                from tools.batch_manager import list_batches, load_batch, AppConfig as BMConfig
-                bm_cfg = BMConfig()
-                for p in personas:
-                    pname = p["name"]
-                    doc_count = p.get("doc_count", 0)
-                    st.markdown(f"**{pname}** — {doc_count} fragmentos")
-                    batch_ids = list_batches(pname, bm_cfg)
-                    for bid in batch_ids[-5:]:
-                        try:
-                            batch = load_batch(bid, pname, bm_cfg)
-                            items = batch.get("items", [])
-                            created = batch.get("created", "")[:10]
-                            st.caption(f"  📦 {bid[:16]}… ({len(items)}) {created}")
-                            for item in items:
-                                tasks = item.get("tasks", {})
-                                pending_t = [
-                                    t for t, s in tasks.items()
-                                    if s not in {"done", "skipped"} and t != "download"
-                                ]
-                                if pending_t and tasks.get("download") == "done":
-                                    btn_key = f"resume_{bid}_{item.get('index', 0)}"
-                                    if st.button(f"▶️ Retomar {bid[:10]}…", key=btn_key):
-                                        st.session_state.pipeline_running = True
-                                        resume_pipeline(bid, item, pname)
-                                        st.session_state.pipeline_running = False
-                                        st.rerun()
-                        except Exception:
-                            pass
-                    # Thumbnails de screenshots
-                    raw_base = bm_cfg.raw_data_dir / pname
-                    if raw_base.exists():
-                        for bid in batch_ids[-3:]:
-                            raw_dir = raw_base / bid
-                            if raw_dir.exists():
-                                imgs = sorted([
-                                    f for f in raw_dir.iterdir()
-                                    if f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
-                                ])
-                                if imgs:
-                                    with st.expander(f"📷 {bid[:12]}… ({len(imgs)})", expanded=False):
-                                        cols = st.columns(min(len(imgs[:6]), 3))
-                                        for i, img in enumerate(imgs[:6]):
-                                            with cols[i % 3]:
-                                                st.image(str(img), caption=img.name, use_column_width=True)
-                    st.divider()
-            except Exception as exc:
-                st.warning(f"Erro ao carregar memórias: {exc}")
+    # Botões de modal: Memórias e Batches
+    _btn_mem, _btn_bat = st.columns(2)
+    with _btn_mem:
+        if st.button(
+            "🧠 Memórias",
+            use_container_width=True,
+            disabled=not st.session_state.active_persona,
+            help="Ver e gerenciar documentos na memória da persona",
+        ):
+            st.session_state.show_memories_modal = True
+            st.rerun()
+    with _btn_bat:
+        if st.button(
+            "📦 Batches",
+            use_container_width=True,
+            disabled=not st.session_state.active_persona,
+            help="Ver e reprocessar batches de ingestão",
+        ):
+            st.session_state.show_batches_modal = True
+            st.rerun()
+
+    # Abre os modais se solicitado
+    if st.session_state.get("show_memories_modal") and st.session_state.active_persona:
+        st.session_state.show_memories_modal = False
+        memories_modal(st.session_state.active_persona)
+
+    if st.session_state.get("show_batches_modal") and st.session_state.active_persona:
+        st.session_state.show_batches_modal = False
+        batches_modal(st.session_state.active_persona)
 
     st.divider()
 
@@ -657,6 +982,32 @@ with st.sidebar:
         st.rerun()
 
     st.caption("FASE 12 — v0.1")
+
+# ---------------------------------------------------------------------------
+# Handler de reprocessamento de batch (disparado pelos modais)
+# ---------------------------------------------------------------------------
+
+if st.session_state.get("_batch_reprocess"):
+    _rp = st.session_state.pop("_batch_reprocess")
+    _rp_bid = _rp["batch_id"]
+    _rp_persona = _rp["persona"]
+    _rp_indices = _rp["indices"]
+    _rp_label = _rp.get("label", "itens selecionados")
+
+    with st.status(f"♻️ Reprocessando {_rp_label}…", expanded=True) as _rp_status:
+        _rp_result = process_specific_items(_rp_bid, _rp_persona, _rp_indices, _rp_status)
+
+    if is_error(_rp_result):
+        chat_add("assistant", f"❌ Reprocessamento falhou: {_rp_result['error']}")
+    else:
+        _n = _rp_result.get("chunks_inserted", 0)
+        _ok = _rp_result.get("items_indexed", 0)
+        chat_add(
+            "assistant",
+            f"♻️ Reprocessamento concluído — **{_ok}** item(s), **{_n}** fragmento(s) indexado(s).\n\n"
+            f"Batch: `{_rp_bid}` · Persona: **{_rp_persona}**",
+        )
+    st.rerun()
 
 # ---------------------------------------------------------------------------
 # Área de chat principal
