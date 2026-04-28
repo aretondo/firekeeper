@@ -88,6 +88,54 @@ def slugify(value: str, max_length: int = 80) -> str:
     return (base or "site")[:max_length]
 
 
+# ---------------------------------------------------------------------------
+# DOM text cleaning
+# ---------------------------------------------------------------------------
+
+# Navigation/UI single-token labels that appear as isolated lines in DOM dumps.
+# These are filtered when they appear as standalone lines (≤3 words).
+_DOM_NOISE_WORDS: frozenset[str] = frozenset({
+    "procurar", "idioma", "vigiar", "editar", "buscar", "search", "menu",
+    "home", "início", "voltar", "fechar", "compartilhar", "inscrever",
+    "assinar", "newsletter", "subscribe", "notifications", "notificações",
+    "login", "entrar", "cadastrar", "sair", "skip", "pular",
+    "copyright", "privacidade", "cookies", "termos", "settings",
+    "ver mais", "leia mais", "read more", "saiba mais",
+    "compartilhar notícia", "ver comentários",
+})
+
+
+def clean_dom_text(text: str) -> str:
+    """Remove typical nav/UI boilerplate from DOM text extraction.
+
+    Strategy:
+    - Deduplicate lines.
+    - Drop isolated lines (≤3 words) whose lowercase content is in _DOM_NOISE_WORDS.
+    - Collapse runs of blank lines to at most one blank line.
+    """
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    consecutive_blank = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if consecutive_blank == 0:
+                cleaned.append("")
+            consecutive_blank += 1
+            continue
+        consecutive_blank = 0
+        if line in seen:
+            continue
+        seen.add(line)
+        # Filter isolated noise words/phrases
+        lower = line.lower()
+        words = lower.split()
+        if len(words) <= 3 and lower in _DOM_NOISE_WORDS:
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
 def to_relpath(path: Path, root: Path) -> str:
     try:
         return str(path.resolve().relative_to(root.resolve()))
@@ -412,23 +460,47 @@ def crawl_page(
 
     # Extract full DOM text ONCE per page visit (before scroll loop)
     # This is always available as a reliable text source regardless of LLaVA quality
+    # Smart DOM extraction: focus on main content area, strip nav/header/footer noise
+    _DOM_EXTRACT_JS = """() => {
+        const noise = [
+            'nav', 'header', 'footer', 'aside',
+            '[role="navigation"]', '[role="banner"]', '[role="contentinfo"]', '[role="complementary"]',
+            'script', 'style', 'noscript',
+            '.navbox', '.sidebar', '.toc', '#toc',
+            '.mw-navigation', '#mw-navigation', '.mw-footer', '#footer-info',
+            '.menu', '.navbar', '.breadcrumb', '.breadcrumbs',
+            '[aria-hidden="true"]', '.cookie-banner', '.cookie-notice',
+            '.ad', '.advertisement', '.promo', '.related-posts'
+        ];
+        const mains = [
+            'main', 'article', '[role="main"]',
+            '#content', '#main', '#main-content',
+            '.main-content', '.article-content', '.post-content',
+            '.entry-content', '.page-content',
+            '.mw-body-content', '#mw-content-text'
+        ];
+        let root = null;
+        for (const sel of mains) {
+            const el = document.querySelector(sel);
+            if (el && (el.innerText || '').trim().length > 200) { root = el; break; }
+        }
+        if (!root) root = document.body;
+        const clone = root.cloneNode(true);
+        for (const sel of noise) { clone.querySelectorAll(sel).forEach(el => el.remove()); }
+        return (clone.innerText || clone.textContent || '').trim();
+    }"""
     try:
-        raw_dom = page.evaluate("() => document.body.innerText") or ""
+        raw_dom = page.evaluate(_DOM_EXTRACT_JS) or ""
         # Some JS-heavy sites need extra time to hydrate; retry once if DOM looks empty
         if len(raw_dom.strip()) < 100:
             log("  DOM parece vazio, aguardando 2s para hidratação JS...")
             page.wait_for_timeout(2000)
-            raw_dom = page.evaluate("() => document.body.innerText") or ""
+            raw_dom = page.evaluate(_DOM_EXTRACT_JS) or ""
         log(f"  DOM bruto obtido: {len(raw_dom)} chars")
-        seen_dom: set[str] = set()
-        deduped_dom: list[str] = []
-        for line in raw_dom.splitlines():
-            stripped = line.strip()
-            if stripped and stripped not in seen_dom:
-                seen_dom.add(stripped)
-                deduped_dom.append(stripped)
-        dom_text = "\n".join(deduped_dom)
-    except Exception:
+        dom_text = clean_dom_text(raw_dom)
+        log(f"  DOM após limpeza: {len(dom_text)} chars")
+    except Exception as exc:
+        log(f"  Falha ao extrair DOM: {exc}")
         dom_text = ""
 
     # Save DOM text to disk as ground-truth reference for ingestion consensus
@@ -510,8 +582,19 @@ def crawl_page(
 
 
 def compile_content(url: str, sections: list[str]) -> str:
+    """Build the archival _raw.txt content.
+
+    LLaVA visual descriptions are relegated to a supplemental section at the
+    end so they do not dilute the main text content used for indexing.
+    DOM text sections (the canonical text source) come first.
+    """
     header = f"=== Site analisado: {url} ===\n=== Data: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n\n"
-    body = "\n\n---\n\n".join(s.strip() for s in sections if s.strip())
+    dom_sections = [s.strip() for s in sections if s.strip() and not s.strip().startswith("[Descrição scroll")]
+    visual_sections = [s.strip() for s in sections if s.strip() and s.strip().startswith("[Descrição scroll")]
+    body_parts = dom_sections
+    if visual_sections:
+        body_parts = body_parts + ["\n--- Contexto visual (LLaVA) ---\n"] + visual_sections
+    body = "\n\n---\n\n".join(p for p in body_parts if p)
     return header + body
 
 

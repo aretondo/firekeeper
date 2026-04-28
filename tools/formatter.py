@@ -96,14 +96,35 @@ Dado um trecho de transcrição, extraia as seguintes informações em JSON vál
 Responda APENAS com JSON, sem texto adicional. Exemplo:
 {"tags": ["mediunidade", "formacao_moral"], "summary": "Reunião sobre...", "speaker_tone": "didático"}"""
 
-_METADATA_SYSTEM_PROMPT_TEXT = """Você é um assistente que analisa textos espirituais, filosóficos ou doutrinários.
-Dado um trecho de texto (pode ser capítulo de livro, artigo ou documento), extraia as seguintes informações em JSON válido:
-- tags: lista de 3 a 7 palavras-chave em snake_case (ex: caridade, lei_divina, reencarnacao, evangelho)
+_METADATA_SYSTEM_PROMPT_TEXT = """Você é um assistente que analisa textos web, artigos e documentos.
+Dado um trecho de texto, extraia as seguintes informações em JSON válido:
+- tags: lista de 3 a 7 palavras-chave em snake_case (ex: saude_digital, sus, telemedicina)
 - summary: resumo em 1-2 frases em português descrevendo o tema central do trecho
-- speaker_tone: estilo do texto (ex: doutrinário, filosófico, narrativo, reflexivo, instrutivo)
+- speaker_tone: estilo do texto (ex: jornalístico, científico, informativo, doutrinário, narrativo)
+- date_published: data de publicação/criação do conteúdo no formato YYYY-MM-DD. Use null se não encontrar.
 
 Responda APENAS com JSON, sem texto adicional. Exemplo:
-{"tags": ["caridade", "lei_divina"], "summary": "Capítulo sobre a lei do amor e suas implicações...", "speaker_tone": "doutrinário"}"""
+{"tags": ["saude_digital", "sus"], "summary": "Artigo sobre...", "speaker_tone": "jornalístico", "date_published": "2023-01-27"}"""
+
+
+def _extract_date_from_url(url: str) -> str:
+    """Try to extract a publication date embedded in the URL (e.g. /2023/01/27/)."""
+    patterns = [
+        r'(\d{4})[/\-](\d{2})[/\-](\d{2})',  # 2023/01/27 or 2023-01-27
+        r'/(\d{4})(\d{2})(\d{2})/',            # /20230127/
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            year, month, day = m.group(1), m.group(2), m.group(3)
+            try:
+                d = date(int(year), int(month), int(day))
+                # Sanity check: year between 2000 and today
+                if 2000 <= d.year <= date.today().year:
+                    return str(d)
+            except ValueError:
+                continue
+    return ""
 
 
 def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any], source_type: str = "audio") -> dict[str, Any]:
@@ -117,7 +138,8 @@ def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any], source_type: st
     sample = text_sample[:3000].strip()
 
     # Choose prompt based on content origin
-    is_text_doc = source_type in {"text_file", "pdf_file", "image_file"}
+    # website, text_file, pdf_file, image_file all use the text/document prompt
+    is_text_doc = source_type in {"text_file", "pdf_file", "image_file", "website"}
     system_prompt = _METADATA_SYSTEM_PROMPT_TEXT if is_text_doc else _METADATA_SYSTEM_PROMPT_AUDIO
     user_label = "Texto" if is_text_doc else "Transcrição"
 
@@ -145,8 +167,15 @@ def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any], source_type: st
 
     summary = str(data.get("summary", "")).strip()
     speaker_tone = str(data.get("speaker_tone", "")).strip()
+    date_published = str(data.get("date_published") or "").strip()
+    # Validate date format; discard if malformed
+    if date_published:
+        try:
+            date.fromisoformat(date_published)
+        except ValueError:
+            date_published = ""
 
-    return {"tags": tags, "summary": summary, "speaker_tone": speaker_tone}
+    return {"tags": tags, "summary": summary, "speaker_tone": speaker_tone, "date_published": date_published}
 
 
 def _extract_metadata_heuristic(title: str, source_url: str) -> dict[str, Any]:
@@ -160,10 +189,13 @@ def _extract_metadata_heuristic(title: str, source_url: str) -> dict[str, Any]:
     if not tags:
         tags = ["audio", "transcricao"]
 
+    date_published = _extract_date_from_url(source_url)
+
     return {
         "tags": tags,
         "summary": f"Transcrição de: {title}",
         "speaker_tone": "não identificado",
+        "date_published": date_published,
     }
 
 
@@ -230,6 +262,8 @@ def _yaml_str(value: str) -> str:
 def build_markdown(item_data: dict[str, Any], meta: dict[str, Any], content: str, doc_id: str, notes: str = "") -> str:
     content_hash = hashlib.sha256(content.encode()).hexdigest()
     tags_yaml = "\n".join(f"  - {t}" for t in meta["tags"])
+    date_published = meta.get("date_published") or ""
+    date_ingested = str(date.today())
 
     lines = [
         "---",
@@ -240,7 +274,8 @@ def build_markdown(item_data: dict[str, Any], meta: dict[str, Any], content: str
         f"source_url: {item_data['url']}",
         f"slug: {item_data['slug']}",
         f"created: '{item_data['created']}'",
-        f"date: '{date.today()}'",
+        f"date_ingested: '{date_ingested}'",
+        f"date_published: {_yaml_str(date_published) if date_published else 'null'}",
         "tags:",
         tags_yaml,
         f"summary: {_yaml_str(meta['summary'])}",

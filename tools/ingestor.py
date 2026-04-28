@@ -79,18 +79,54 @@ def load_config() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def chunk_text(text: str, chunk_size: int, overlap: int) -> list[str]:
-    """Split text into overlapping character-level chunks."""
+    """Paragraph-aware chunking.
+
+    Splits the text on double-newlines first (paragraph boundaries).  Short
+    paragraphs are merged together until they approach chunk_size.  Long
+    paragraphs that exceed chunk_size are split by characters with overlap.
+    This keeps semantically related sentences together and avoids mid-sentence
+    cuts as much as possible.
+    """
+    import re
+    paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text.strip()) if p.strip()]
+
     chunks: list[str] = []
-    start = 0
-    text = text.strip()
-    while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        if end >= len(text):
-            break
-        start = end - overlap
+    current_parts: list[str] = []
+    current_len: int = 0
+
+    def _flush_current() -> None:
+        if current_parts:
+            chunks.append("\n\n".join(current_parts))
+
+    for para in paragraphs:
+        # Very long single paragraph: split by characters
+        if len(para) > chunk_size:
+            _flush_current()
+            current_parts = []
+            current_len = 0
+            start = 0
+            while start < len(para):
+                end = start + chunk_size
+                chunk = para[start:end].strip()
+                if chunk:
+                    chunks.append(chunk)
+                if end >= len(para):
+                    break
+                start = end - overlap
+            continue
+
+        sep = 2 if current_parts else 0  # "\n\n" costs 2 chars
+        if current_len + sep + len(para) > chunk_size and current_parts:
+            _flush_current()
+            # Carry overlap: re-use the last paragraph as context seed if it fits
+            seed = current_parts[-1] if len(current_parts[-1]) <= overlap else ""
+            current_parts = [seed, para] if seed else [para]
+            current_len = (len(seed) + 2 + len(para)) if seed else len(para)
+        else:
+            current_parts.append(para)
+            current_len += sep + len(para)
+
+    _flush_current()
     return chunks
 
 
@@ -190,6 +226,9 @@ def ingest(file_path: Path, collection_name: str, cfg: dict[str, Any]) -> dict[s
     source_url = str(meta.get("source_url", ""))
     tags = meta.get("tags", [])
     tags_str = ",".join(tags) if isinstance(tags, list) else str(tags)
+    # Two-date model: when the original content was published vs. when we indexed it
+    date_published = str(meta.get("date_published") or "").strip()
+    date_ingested = str(meta.get("date_ingested") or meta.get("created") or "").strip()
 
     # Chunk
     chunks = chunk_text(content, cfg["chunk_size"], cfg["chunk_overlap"])
@@ -214,6 +253,8 @@ def ingest(file_path: Path, collection_name: str, cfg: dict[str, Any]) -> dict[s
             "source_url": source_url,
             "chunk_index": i,
             "file_path": str(file_path),
+            "date_published": date_published,
+            "date_ingested": date_ingested,
         }
         for i in range(len(chunks))
     ]
