@@ -65,6 +65,8 @@ _DEFAULTS: dict = {
     "pipeline_running": False,
     # Contexto da última ação (teach/search_web) para uso em perguntas de acompanhamento
     "memory_context": {},
+    # Sinaliza que o usuário quer interromper a próxima operação
+    "stop_requested": False,
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -609,6 +611,16 @@ with st.sidebar:
     if st.session_state.pipeline_running:
         st.warning("⚙️ Pipeline em execução...")
 
+    st.divider()
+    _stop_label = "⏹ Parar operação" if st.session_state.pipeline_running else "⏹ Parar"
+    if st.button(_stop_label, key="stop_btn", use_container_width=True,
+                 help="Cancela a ação pendente e interrompe antes da próxima operação"):
+        st.session_state.stop_requested = True
+        if st.session_state.pending_action:
+            st.session_state.pending_action = None
+            chat_add("assistant", "⏹ Ação pendente cancelada.")
+        st.rerun()
+
     st.caption("FASE 12 — v0.1")
 
 # ---------------------------------------------------------------------------
@@ -799,6 +811,11 @@ if is_error(intent):
     chat_add("assistant", f"❌ Erro ao interpretar: {intent['error']}")
     st.rerun()
 
+# Verifica se o usuário pediu para parar enquanto a interpretação ocorria
+if st.session_state.pop("stop_requested", False):
+    chat_add("assistant", "⏹ Operação interrompida antes de iniciar.")
+    st.rerun()
+
 action = intent.get("action", "unknown")
 intent_persona = (intent.get("persona") or "").strip() or active_persona
 url = (intent.get("url") or "").strip()
@@ -888,6 +905,7 @@ if action == "teach":
                     str(TOOLS_DIR / "web_searcher.py"),
                     "--query", _q, "--persona", intent_persona,
                     "--max-results", "5",
+                    "--depth", "normal",
                     timeout=600,
                 )
                 _prog.empty()
@@ -948,6 +966,7 @@ if action == "teach":
 # search_web
 if action == "search_web":
     _query = (intent.get("query") or "").strip() or user_input
+    _depth = (intent.get("depth") or "normal").strip()
     if not intent_persona:
         chat_add(
             "assistant",
@@ -955,18 +974,21 @@ if action == "search_web":
             "Exemplo: `Pesquisa sobre Ana Estela Haddad na web para o Romano`",
         )
         st.rerun()
+    _depth_label = {"superficial": " (modo rápido)", "detalhada": " (modo detalhado — busca iterativa)"}.get(_depth, "")
     chat_add(
         "assistant",
-        f"🔍 Vou pesquisar **\"{_query}\"** no DuckDuckGo e visitar cada resultado "
-        f"com o Playwright (DOM + screenshots). Isso pode levar alguns minutos...",
+        f"🔍 Vou pesquisar **\"{_query}\"** no DuckDuckGo{_depth_label} "
+        f"e visitar cada resultado com o Playwright (DOM + screenshots). Isso pode levar alguns minutos...",
     )
+    _max_results = "8" if _depth == "detalhada" else "5" if _depth == "normal" else "10"
     with st.status(f"Buscando \"{_query}\"...", expanded=True) as ps:
         _prog = st.empty()
         result = run_tool_streaming(
             _prog,
             str(TOOLS_DIR / "web_searcher.py"),
             "--query", _query, "--persona", intent_persona,
-            "--max-results", "5",
+            "--max-results", _max_results,
+            "--depth", _depth,
             timeout=600,
         )
         _prog.empty()

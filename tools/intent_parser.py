@@ -72,6 +72,25 @@ LOBOTOMIZE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Detecta nível de profundidade para buscas na web
+DEPTH_KEYWORDS_WEB = re.compile(
+    r"\b(superficial|r[aá]pid[ao]?|sem crawl|sem playwright|detalhad[ao]|profund[ao]|aprofundad[ao]|complet[ao]|m[eé]di[ao]|normal)\b",
+    re.IGNORECASE,
+)
+
+
+def _web_depth(message: str) -> str:
+    """Detecta o nível de profundidade de busca na mensagem."""
+    m = DEPTH_KEYWORDS_WEB.search(message)
+    if not m:
+        return "normal"
+    kw = m.group(0).lower()
+    if re.search(r"superficial|rápid|rapid|sem crawl|sem playwright", kw):
+        return "superficial"
+    if re.search(r"detalhad|profund|aprofundad|complet", kw):
+        return "detalhada"
+    return "normal"
+
 # Detecta pedidos de resposta mais detalhada / com mais exemplos
 DETAIL_KEYWORDS = re.compile(
     r"\b(mais detalhes?|mais detalhado|mais completo|completo|detalh[ae]|aprofund[ae]|elabor[ae]"
@@ -108,13 +127,13 @@ list:           {"action":"list",           "persona":"<nome ou vazio>"}
 confirm:        {"action":"confirm"}
 reject:         {"action":"reject"}
 create_persona: {"action":"create_persona", "name":"<nome_slug>", "description":"<descrição completa>"}
-search_web:     {"action":"search_web",     "persona":"<nome>", "query":"<termos de busca limpos>"}
+search_web:     {"action":"search_web",     "persona":"<nome>", "query":"<termos de busca limpos>", "depth":"superficial|normal|detalhada"}
 lobotomize:     {"action":"lobotomize",     "persona":"<nome>", "query":"<assunto ou vazio para apagar tudo>"}
 unknown:        {"action":"unknown",        "raw_message":"<mensagem>", "suggestion":"<sugestão>"}
 
 Regras:
 - Para create_persona: "name" deve ser lowercase, sem acentos, sem espaços (use _ ou -). Extraia a descrição/função da persona diretamente da mensagem do usuário.
-- Para search_web: "query" deve ser os termos de busca limpos (sem "na internet", "na web", etc.). Ex: "pesquisa sobre Ana Estela Haddad na web para o Romano" → query="Ana Estela Haddad".
+- Para search_web: "query" deve ser os termos de busca limpos (sem "na internet", "na web", etc.). Ex: "pesquisa sobre Ana Estela Haddad na web para o Romano" → query="Ana Estela Haddad". "depth" deve ser "superficial" (só resultados DDG, rápido), "normal" (padrão, visita páginas) ou "detalhada" (iterativa, sugere novas buscas).
 - Para ask: "detail_level" deve ser "detailed" quando o usuário pede mais detalhes/exemplos/completo, caso contrário "normal".
 - persona (em teach/ask/list/search_web) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
 - Se a ação for "teach" mas não houver URL na mensagem, verifique se é search_web antes de retornar unknown.
@@ -202,7 +221,8 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         )
         query = _STRIP.sub(" ", message).strip()
         query = re.sub(r"\s{2,}", " ", query).strip()
-        return {"action": "search_web", "persona": persona, "query": query, "source": "heuristic"}
+        depth = _web_depth(message)
+        return {"action": "search_web", "persona": persona, "query": query, "depth": depth, "source": "heuristic"}
 
     # Summarize memory request (e.g. "o que vc guardou sobre Ana Estela Haddad?")
     if SUMMARIZE_KEYWORDS.search(message):
@@ -254,6 +274,7 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
     if action == "search_web":
         result.setdefault("persona", "")
         result.setdefault("query", message.strip())
+        result.setdefault("depth", "normal")
         return result
 
     if action == "summarize_memory":

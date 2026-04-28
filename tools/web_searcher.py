@@ -273,6 +273,108 @@ def crawl_result(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Helpers de profundidade
+# ---------------------------------------------------------------------------
+
+
+def _superficial_items(
+    results: list[dict[str, str]],
+    cfg,
+    raw_dir: Path,
+) -> tuple[list[dict[str, Any]], int]:
+    """Constrói items de batch a partir dos snippets DDG — sem Playwright."""
+    items: list[dict[str, Any]] = []
+    for idx, result in enumerate(results):
+        url = result.get("url", "")
+        if not url or not url.startswith("http"):
+            continue
+        title = result.get("title") or url
+        snippet = result.get("snippet") or "(sem snippet)"
+        url_slug = slugify(f"{idx:02d}_{title[:40]}")
+
+        item_raw_dir = raw_dir / f"item_{idx:02d}"
+        item_raw_dir.mkdir(parents=True, exist_ok=True)
+
+        content = (
+            f"=== Resultado de busca (superficial): {url} ===\n"
+            f"=== Título: {title} ===\n\n"
+            f"{snippet}"
+        )
+        raw_path = item_raw_dir / f"{url_slug}_raw.txt"
+        raw_path.write_text(content, encoding="utf-8")
+
+        items.append({
+            "index": idx,
+            "title": title,
+            "url": url,
+            "slug": url_slug,
+            "snippet": snippet,
+            "status": "done",
+            "downloaded_file": None,
+            "error": None,
+            "source_type": "web_search",
+            "tasks": {
+                "download": "done",
+                "transcribe": "done",
+                "format": "pending",
+                "chunk": "pending",
+                "embed": "pending",
+            },
+            "tool_outputs": {
+                "download": {"source_url": url, "images": []},
+                "transcribe": {
+                    "raw_file": to_relpath(raw_path, cfg.root),
+                    "ocr_file": to_relpath(raw_path, cfg.root),
+                },
+            },
+        })
+        log(f"[superficial item {idx}] {url[:80]}")
+
+    return items, len(items)
+
+
+def _suggest_followup_queries(initial_query: str, found_items: list[dict[str, Any]]) -> list[str]:
+    """Usa LLM para sugerir consultas de busca complementares baseadas nos resultados encontrados."""
+    import ollama as _ollama
+
+    model = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+    base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+
+    titles = [it.get("title", "") for it in found_items if it.get("title")]
+    snippets = [it.get("snippet", "") for it in found_items if it.get("snippet")]
+
+    context = "\n".join(f"- {t}" for t in titles[:8])
+    if snippets:
+        context += "\n\nTrechos encontrados:\n" + "\n".join(f"- {s[:120]}" for s in snippets[:4])
+
+    prompt = (
+        f'Realizei uma busca por "{initial_query}" e encontrei:\n{context}\n\n'
+        f'Baseado nesses resultados, sugira 2 consultas de busca adicionais em português '
+        f'para aprofundar o tema, cobrindo aspectos importantes que ainda não apareceram.\n'
+        f'Retorne APENAS JSON: {{"queries": ["consulta1", "consulta2"]}}\n'
+        f'Sem texto adicional.'
+    )
+
+    try:
+        client = _ollama.Client(host=base_url)
+        resp = client.chat(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = resp["message"]["content"]
+        start = raw.find("{")
+        end = raw.rfind("}") + 1
+        if start >= 0 and end > start:
+            data = json.loads(raw[start:end])
+            queries = [q.strip() for q in data.get("queries", []) if q.strip()]
+            log(f"Consultas sugeridas pelo LLM: {queries}")
+            return queries[:3]
+    except Exception as exc:
+        log(f"Falha ao sugerir consultas complementares: {exc}")
+    return []
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Busca na web via DDG + Playwright crawler.")
     parser.add_argument("--query", required=True, help="Consulta de busca")
@@ -280,6 +382,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-results", type=int, default=5, help="Máximo de resultados a crawlear (default: 5)")
     parser.add_argument("--max-scrolls", type=int, default=3, help="Scrolls por página no Playwright (default: 3)")
     parser.add_argument("--max-clicks", type=int, default=0, help="Links a seguir por página (default: 0)")
+    parser.add_argument("--depth", choices=["superficial", "normal", "detalhada"], default="normal",
+                        help="Profundidade: superficial (só DDG, sem Playwright), normal (padrão), detalhada (iterativa)")
     parser.add_argument("--no-mobile", dest="mobile", action="store_false", help="Usar viewport desktop")
     parser.set_defaults(mobile=True)
     return parser.parse_args()
@@ -302,55 +406,87 @@ def main() -> None:
     raw_dir = cfg.data_dir / "raw" / persona / batch_id
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    # 3. Crawl com Playwright
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        emit_error("Playwright não instalado. Execute: pip install playwright && playwright install chromium")
-
     items: list[dict[str, Any]] = []
     items_crawled = 0
 
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        if args.mobile:
-            mobile_ua = (
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) "
-                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1"
-            )
-            context = browser.new_context(
-                viewport={"width": 390, "height": 844},
-                user_agent=mobile_ua,
-                is_mobile=True,
-                has_touch=True,
-            )
-        else:
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-            )
-        page = context.new_page()
-
+    if args.depth == "superficial":
+        # --- Modo superficial: sem Playwright, apenas snippets DDG ---
+        log("Modo superficial: usando apenas snippets DDG (sem Playwright)")
+        items, items_crawled = _superficial_items(results, cfg, raw_dir)
+    else:
+        # --- Modos normal e detalhada: usa Playwright ---
         try:
-            for idx, result in enumerate(results):
-                url = result.get("url", "")
-                if not url or not url.startswith("http"):
-                    log(f"[item {idx}] URL inválida, pulando: {url!r}")
-                    continue
-                item = crawl_result(
-                    page, idx, result, cfg, raw_dir,
-                    max_scrolls=args.max_scrolls,
-                    max_clicks=args.max_clicks,
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            emit_error("Playwright não instalado. Execute: pip install playwright && playwright install chromium")
+
+        mobile_ua = (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1"
+        )
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            if args.mobile:
+                context = browser.new_context(
+                    viewport={"width": 390, "height": 844},
+                    user_agent=mobile_ua,
+                    is_mobile=True,
+                    has_touch=True,
                 )
-                items.append(item)
-                if item["status"] in ("done", "partial"):
-                    items_crawled += 1
-        finally:
-            browser.close()
+            else:
+                context = browser.new_context(
+                    viewport={"width": 1280, "height": 800},
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                )
+            page = context.new_page()
+
+            try:
+                for idx, result in enumerate(results):
+                    url = result.get("url", "")
+                    if not url or not url.startswith("http"):
+                        log(f"[item {idx}] URL inválida, pulando: {url!r}")
+                        continue
+                    item = crawl_result(
+                        page, idx, result, cfg, raw_dir,
+                        max_scrolls=args.max_scrolls,
+                        max_clicks=args.max_clicks,
+                    )
+                    items.append(item)
+                    if item["status"] in ("done", "partial"):
+                        items_crawled += 1
+
+                # --- Modo detalhada: LLM sugere consultas complementares ---
+                if args.depth == "detalhada" and items:
+                    followup_queries = _suggest_followup_queries(args.query, items)
+                    for fq in followup_queries[:2]:
+                        log(f"Busca complementar: '{fq}'")
+                        fq_results = ddg_search(fq, max_results=3)
+                        for fq_result in fq_results:
+                            fq_url = fq_result.get("url", "")
+                            if not fq_url or not fq_url.startswith("http"):
+                                continue
+                            # Evita URLs já visitadas
+                            if any(it.get("url") == fq_url for it in items):
+                                log(f"URL duplicada, pulando: {fq_url[:60]}")
+                                continue
+                            idx_new = len(items)
+                            item = crawl_result(
+                                page, idx_new, fq_result, cfg, raw_dir,
+                                max_scrolls=args.max_scrolls,
+                                max_clicks=args.max_clicks,
+                            )
+                            # Anota a query de origem no item
+                            item["followup_query"] = fq
+                            items.append(item)
+                            if item["status"] in ("done", "partial"):
+                                items_crawled += 1
+            finally:
+                browser.close()
 
     if not items:
         emit_error("Nenhum item pôde ser processado.")

@@ -1177,6 +1177,39 @@ Usuário: "apaga a memória do Romano" / "esquece o que você guardou sobre X"
 
 ---
 
+## FASE 21 — Botão Parar + Busca Web com Profundidade ✅ Concluída
+
+### 21.1 — Botão "⏹ Parar" no Streamlit
+- [x] `stop_requested` adicionado ao `_DEFAULTS` do session_state
+- [x] Botão "⏹ Parar" sempre visível no sidebar (desabilita `pending_action` imediatamente)
+- [x] Check após `intent_parser` — se o usuário clicou Parar durante a interpretação, ação é cancelada antes de iniciar
+- **Limitação conhecida**: não interrompe mid-stream de subprocessos bloqueantes (crawl ativo); age entre operações
+
+### 21.2 — Profundidade de busca na web (`depth`)
+**intent_parser.py:**
+- [x] `DEPTH_KEYWORDS_WEB` regex detecta: superficial/rápido → `"superficial"`, detalhada/profunda/aprofundada → `"detalhada"`, demais → `"normal"`
+- [x] `_web_depth(message)` helper
+- [x] `search_web` JSON agora inclui `"depth": "superficial|normal|detalhada"`
+- [x] SYSTEM_PROMPT e heurística atualizados
+
+**web_searcher.py:**
+- [x] `--depth superficial|normal|detalhada` adicionado ao CLI
+- [x] Modo `superficial`: sem Playwright, apenas snippets DDG — resultado em ~3s (ideal para triagem)
+- [x] Modo `normal`: comportamento anterior (DDG + Playwright, 5 resultados)
+- [x] Modo `detalhada`: DDG + Playwright (8 resultados) + LLM sugere 2 consultas complementares → crawl adicional (3 por consulta) → batch unificado
+
+**app.py:**
+- [x] `depth` extraído do intent e passado ao `web_searcher.py`
+- [x] `max-results` ajustado por depth: superficial=10, normal=5, detalhada=8
+- [x] Label informativo no chat mostra o modo ativo
+
+### Exemplos de uso
+- `"pesquisa superficial sobre PROADI-SUS na web"` → só snippets DDG, ~3s
+- `"busca sobre Ana Estela Haddad na web para proadi-susi"` → modo normal (~60s)
+- `"pesquisa detalhada sobre gestão hospitalar SUS"` → iterativa: busca inicial + LLM sugere 2 queries complementares + crawl adicional (~5min)
+
+---
+
 ## BUGS CONHECIDOS / PENDENTES
 
 ### BUG-01 — `charmap` codec ao consultar persona (Windows)
