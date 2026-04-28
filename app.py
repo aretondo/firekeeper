@@ -1149,8 +1149,9 @@ if action == "ask":
         try:
             from tools.reasoner import reason as _reason, load_config as _reason_cfg
             _rcfg = _reason_cfg()
+            _detail = (intent.get("detail_level") or "normal").strip()
             _ask_status.update(label="🔍 Buscando contexto relevante...")
-            result = _reason(persona=intent_persona, question=question, cfg=_rcfg)
+            result = _reason(persona=intent_persona, question=question, cfg=_rcfg, detail_level=_detail)
             _ask_status.update(label="✅ Resposta pronta", state="complete")
             answer = result.get("answer", "(sem resposta)")
             sources = result.get("sources", [])

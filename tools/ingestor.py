@@ -68,9 +68,11 @@ def load_config() -> dict[str, Any]:
         "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
         "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
-        "chunk_size": int(os.getenv("CHUNK_SIZE", "1500")),
-        "chunk_overlap": int(os.getenv("CHUNK_OVERLAP", "150")),
+        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "qwen3-embedding:latest"),
+        "chunk_size": int(os.getenv("CHUNK_SIZE", "800")),
+        "chunk_overlap": int(os.getenv("CHUNK_OVERLAP", "120")),
+        "audio_chunk_size": int(os.getenv("AUDIO_CHUNK_SIZE", "700")),
+        "audio_chunk_overlap": int(os.getenv("AUDIO_CHUNK_OVERLAP", "150")),
     }
 
 
@@ -127,6 +129,34 @@ def chunk_text(text: str, chunk_size: int, overlap: int) -> list[str]:
             current_len += sep + len(para)
 
     _flush_current()
+    return chunks
+
+
+def chunk_audio_text(text: str, chunk_size: int, overlap: int) -> list[str]:
+    """Chunking por tamanho fixo com overlap maior, ideal para transcrições de áudio.
+
+    Transcrições do Whisper raramente contêm \\n\\n naturais, então o chunking
+    por parágrafo seria ineficaz. Este modo divide por tamanho de caractere,
+    respeitando fronteiras de frase (`.`, `!`, `?`) quando possível.
+    """
+    import re
+    text = text.strip()
+    if not text:
+        return []
+    # Tenta quebrar em sentenças
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    chunks: list[str] = []
+    current = ""
+    for sent in sentences:
+        if len(current) + len(sent) + 1 > chunk_size and current:
+            chunks.append(current.strip())
+            # Overlap: usa final do chunk anterior como semente
+            carry = current[-overlap:].strip() if overlap else ""
+            current = (carry + " " + sent).strip() if carry else sent
+        else:
+            current = (current + " " + sent).strip() if current else sent
+    if current:
+        chunks.append(current.strip())
     return chunks
 
 
@@ -230,8 +260,19 @@ def ingest(file_path: Path, collection_name: str, cfg: dict[str, Any]) -> dict[s
     date_published = str(meta.get("date_published") or "").strip()
     date_ingested = str(meta.get("date_ingested") or meta.get("created") or "").strip()
 
-    # Chunk
-    chunks = chunk_text(content, cfg["chunk_size"], cfg["chunk_overlap"])
+    # Chunk — usa modo áudio para transcrições, modo parágrafo para web/texto
+    source_type = str(meta.get("source_type", "")).lower()
+    is_audio_source = source_type in {"audio", "audio_file", "url"} or not source_type
+    if is_audio_source:
+        # Verifica se o conteúdo parece transcrição (poucas quebras de parágrafo)
+        para_count = content.count("\n\n")
+        if para_count < max(2, len(content) // 1000):
+            log_stderr(f"modo audio-chunk ativado (source_type={source_type!r}, \\n\\n count={para_count})")
+            chunks = chunk_audio_text(content, cfg["audio_chunk_size"], cfg["audio_chunk_overlap"])
+        else:
+            chunks = chunk_text(content, cfg["chunk_size"], cfg["chunk_overlap"])
+    else:
+        chunks = chunk_text(content, cfg["chunk_size"], cfg["chunk_overlap"])
     if not chunks:
         emit_error("Nenhum chunk gerado. Verifique o conteúdo do arquivo.")
 

@@ -72,6 +72,14 @@ LOBOTOMIZE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Detecta pedidos de resposta mais detalhada / com mais exemplos
+DETAIL_KEYWORDS = re.compile(
+    r"\b(mais detalhes?|mais detalhado|mais completo|completo|detalh[ae]|aprofund[ae]|elabor[ae]"
+    r"|com exemplos?|explica melhor|explique melhor|me d[aá] mais|amplia[rr]?"
+    r"|resposta longa|resposta completa|be more specific|more details?)\b",
+    re.IGNORECASE,
+)
+
 # Detecta perguntas sobre o que foi guardado/salvo na memória (intent summarize_memory)
 SUMMARIZE_KEYWORDS = re.compile(
     r"\b(o que (você|vc|tu) guardou|o que foi (guardado|salvo)|o que (você|vc) salvou|oq vc guardou|o que voce guardou|o que você guardou)\b",
@@ -95,7 +103,7 @@ Possíveis ações:
 
 Formato de saída por ação:
 teach:          {"action":"teach",          "persona":"<nome>", "url":"<url>", "note":"<nota>"}
-ask:            {"action":"ask",            "persona":"<nome>", "question":"<pergunta>"}
+ask:            {"action":"ask",            "persona":"<nome>", "question":"<pergunta>", "detail_level":"normal|detailed"}
 list:           {"action":"list",           "persona":"<nome ou vazio>"}
 confirm:        {"action":"confirm"}
 reject:         {"action":"reject"}
@@ -107,6 +115,7 @@ unknown:        {"action":"unknown",        "raw_message":"<mensagem>", "suggest
 Regras:
 - Para create_persona: "name" deve ser lowercase, sem acentos, sem espaços (use _ ou -). Extraia a descrição/função da persona diretamente da mensagem do usuário.
 - Para search_web: "query" deve ser os termos de busca limpos (sem "na internet", "na web", etc.). Ex: "pesquisa sobre Ana Estela Haddad na web para o Romano" → query="Ana Estela Haddad".
+- Para ask: "detail_level" deve ser "detailed" quando o usuário pede mais detalhes/exemplos/completo, caso contrário "normal".
 - persona (em teach/ask/list/search_web) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
 - Se a ação for "teach" mas não houver URL na mensagem, verifique se é search_web antes de retornar unknown.
 - Retorne APENAS o JSON. Nenhum outro texto."""
@@ -219,7 +228,8 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         return {"action": "list", "persona": persona, "source": "heuristic"}
 
     if ASK_KEYWORDS.search(message):
-        return {"action": "ask", "persona": persona, "question": message.strip(), "source": "heuristic"}
+        detail = "detailed" if DETAIL_KEYWORDS.search(message) else "normal"
+        return {"action": "ask", "persona": persona, "question": message.strip(), "detail_level": detail, "source": "heuristic"}
 
     return {
         "action": "unknown",
@@ -269,6 +279,7 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
 
     elif action == "ask":
         result.setdefault("persona", "")
+        result.setdefault("detail_level", "normal")
         if not result.get("question"):
             result["question"] = message.strip()
 

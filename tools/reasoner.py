@@ -53,8 +53,9 @@ def load_config() -> dict[str, Any]:
         "ollama_model": os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
         "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
-        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
+        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "qwen3-embedding:latest"),
         "qa_top_k": int(os.getenv("QA_TOP_K", "5")),
+        "qa_top_k_detailed": int(os.getenv("QA_TOP_K_DETAILED", "12")),
     }
 
 
@@ -250,8 +251,13 @@ def reason(
     question: str,
     cfg: dict[str, Any],
     top_k: int | None = None,
+    detail_level: str = "normal",
 ) -> dict[str, Any]:
     """Executa o loop ReAct para responder a uma pergunta.
+
+    Args:
+        detail_level: "normal" ou "detailed" — se "detailed", usa top_k maior
+            e contexto maior para respostas mais completas.
 
     Retorna:
         {
@@ -261,8 +267,14 @@ def reason(
           "iterations": int,
         }
     """
+    is_detailed = detail_level == "detailed"
+    _max_context = MAX_CONTEXT_CHARS * 2 if is_detailed else MAX_CONTEXT_CHARS
+
     if top_k is None:
-        top_k = min(cfg.get("qa_top_k", 5), MAX_CHUNKS_PER_STEP)
+        if is_detailed:
+            top_k = min(cfg.get("qa_top_k_detailed", 12), MAX_CHUNKS_PER_STEP * 2)
+        else:
+            top_k = min(cfg.get("qa_top_k", 5), MAX_CHUNKS_PER_STEP)
 
     persona_prompt = _load_persona_prompt(persona, cfg)
     all_sources: list[dict[str, Any]] = []
@@ -280,14 +292,16 @@ def reason(
 
     for step_i in range(MAX_STEPS):
         context_block = "\n\n".join(context_parts) if context_parts else "(nenhuma busca realizada ainda)"
-        if len(context_block) > MAX_CONTEXT_CHARS:
-            context_block = context_block[:MAX_CONTEXT_CHARS] + "\n\n[contexto truncado para caber no prompt]"
+        if len(context_block) > _max_context:
+            context_block = context_block[:_max_context] + "\n\n[contexto truncado para caber no prompt]"
 
         user_msg = _REACT_USER_TEMPLATE.format(
             persona_prompt=persona_prompt,
             question=question,
             context_block=context_block,
         )
+        if is_detailed:
+            user_msg += "\n\nIMPORTANTE: O usuário pediu uma resposta DETALHADA. Use todo o contexto disponível, inclua exemplos e elabore cada ponto. A resposta pode (e deve) ser longa."
         messages = [
             {"role": "system", "content": _REACT_SYSTEM},
             {"role": "user", "content": user_msg},

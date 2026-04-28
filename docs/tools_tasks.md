@@ -1146,6 +1146,37 @@ Usuário: "apaga a memória do Romano" / "esquece o que você guardou sobre X"
 
 ---
 
+## FASE 20 — Tuning de Embeddings ✅ Concluída
+
+### 20.1 — Modelo: `qwen3-embedding` (substituiu `nomic-embed-text`)
+- [x] Trocar `OLLAMA_EMBED_MODEL=qwen3-embedding:latest` no `.env`
+- [x] Atualizar defaults em `ingestor.py`, `searcher.py`, `reasoner.py`, `lobotomizer.py`
+- [x] Modelo já instalado: `ollama pull qwen3-embedding` (confirmado disponível)
+- [ ] **Re-ingestão obrigatória** de todos os docs existentes (índice incompatível com modelo anterior)
+
+### 20.2 — Chunk size ajustado para transcrições PT-BR
+- [x] `CHUNK_SIZE=800`, `CHUNK_OVERLAP=120` (era 1500/150)
+- [x] `AUDIO_CHUNK_SIZE=700`, `AUDIO_CHUNK_OVERLAP=150` — modo especial para áudio
+- [x] `ingestor.py`: detecta automaticamente transcri\u00e7\u00f5es de áudio (baixa densidade de `\n\n`) e usa `chunk_audio_text()` (por sentença, com overlap maior)
+
+### 20.3 — Threshold de relevância no `searcher.py`
+- [x] `SEARCH_DISTANCE_THRESHOLD=0.55` no `.env`
+- [x] Chunks com `distance > threshold` são descartados (log no stderr)
+- [x] Campo `distance` adicionado ao JSON de resultado
+
+### 20.4 — `top_k` dinâmico por nível de detalhe
+- [x] `QA_TOP_K=10` (normal), `QA_TOP_K_DETAILED=12` (detalhado) no `.env`
+- [x] `intent_parser.py`: `DETAIL_KEYWORDS` regex → `detail_level: "normal"|"detailed"` no JSON de `ask`
+- [x] `reasoner.py`: recebe `detail_level`, usa `top_k_detailed` e `MAX_CONTEXT_CHARS * 2` quando `detailed`
+- [x] `app.py`: passa `detail_level` ao `reason()`
+
+### Exemplos de uso
+- `"O que o Romano sabe sobre caridade?"` → resposta normal (top_k=10)
+- `"Me dá mais detalhes sobre o que o Romano fala sobre caridade"` → resposta detalhada (top_k=12, contexto 2x maior)
+- `"Explica com exemplos o que o Romano ensina sobre mediunidade"` → idem
+
+---
+
 ## BUGS CONHECIDOS / PENDENTES
 
 ### BUG-01 — `charmap` codec ao consultar persona (Windows)

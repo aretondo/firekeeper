@@ -60,7 +60,8 @@ def load_config() -> dict[str, Any]:
         "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
         "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
+        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "qwen3-embedding:latest"),
+        "distance_threshold": float(os.getenv("SEARCH_DISTANCE_THRESHOLD", "0.55")),
     }
 
 
@@ -153,10 +154,14 @@ def search(query: str, collection_name: str, top_k: int, cfg: dict[str, Any]) ->
     metadatas = results.get("metadatas", [[]])[0]
     distances = results.get("distances", [[]])[0]
 
+    threshold = cfg.get("distance_threshold", 0.55)
     formatted: list[dict[str, Any]] = []
     for chunk_id, text, meta, distance in zip(ids, documents, metadatas, distances):
         # ChromaDB returns L2 distance; convert to a 0-1 similarity score
         score = round(1 / (1 + float(distance)), 4)
+        if float(distance) > threshold:
+            log_stderr(f"chunk descartado por threshold (dist={distance:.3f} > {threshold}): {meta.get('title','')[:40]}")
+            continue
         formatted.append({
             "chunk_id": chunk_id,
             "doc_id": meta.get("doc_id", ""),
@@ -166,6 +171,7 @@ def search(query: str, collection_name: str, top_k: int, cfg: dict[str, Any]) ->
             "tags": meta.get("tags", ""),
             "chunk_index": meta.get("chunk_index", 0),
             "score": score,
+            "distance": round(float(distance), 4),
             "text": text,
         })
 
