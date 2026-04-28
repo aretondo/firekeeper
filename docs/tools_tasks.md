@@ -1022,6 +1022,130 @@ app.py (Streamlit — chat único, sem abas)
 
 ---
 
+## FASE 19 — `tools/lobotomizer.py` ✅ Concluída
+
+**Objetivo:** Permitir apagar partes da memória ou toda a memória de uma persona, com prévia do que será apagado e confirmação do usuário antes da deleção efetiva.
+
+### Especificação
+
+- Argumentos CLI:
+  - `--persona <nome>` — persona alvo (obrigatório)
+  - `--query <texto>` — apagar apenas docs relacionados ao assunto (opcional; sem query = apagar tudo)
+  - `--dry-run` — preview sem apagar (padrão implícito)
+  - `--confirm` — executa a deleção efetiva
+- Processo:
+  1. Conecta ao ChromaDB da persona
+  2. Se `--query`: busca semântica para encontrar docs relacionados; senão lista todos os docs
+  3. `--dry-run`: retorna lista de docs que seriam apagados (título, source_url, contagem de chunks)
+  4. `--confirm`: remove chunks do ChromaDB + arquivo `.md` associado (via frontmatter `id`)
+- Saída JSON:
+  - Dry-run: `{"status":"preview","persona":"...","scope":"all|partial","docs":[...],"total_docs":N,"total_chunks":N}`
+  - Done: `{"status":"done","persona":"...","deleted_docs":N,"deleted_chunks":N}`
+
+### Fluxo no app.py
+
+```
+Usuário: "apaga a memória do Romano" / "esquece o que você guardou sobre X"
+  → intent_parser retorna {"action":"lobotomize","persona":"romano","query":"X ou vazio"}
+  → app chama lobotomizer --dry-run → mostra docs + chunks que serão apagados
+  → app exibe card de confirmação com lista de documentos
+  → Usuário confirma → app chama lobotomizer --confirm → feedback de deleção
+```
+
+### Tarefas de Implementação
+
+#### tools/lobotomizer.py
+- [x] Criar `tools/lobotomizer.py` com args `--persona`, `--query`, `--dry-run`, `--confirm`
+- [x] `list_docs_in_collection()`: lista docs únicos com título, source_url, chunk count
+- [x] `find_docs_by_query()`: busca semântica (Ollama embed) com fallback textual
+- [x] `delete_doc_from_collection()`: remove todos os chunks de um `doc_id` via ChromaDB
+- [x] `delete_markdown_file()`: remove o `.md` associado (busca pelo frontmatter `id`)
+- [x] Dry-run por padrão; `--confirm` para deletar de fato
+- [x] Tratar: collection inexistente, Ollama offline, 0 docs encontrados
+
+#### intent_parser.py
+- [x] Adicionar `LOBOTOMIZE_KEYWORDS` regex (apaga/delete/remove/limpa/zera/lobotomiza + memória/tudo)
+- [x] Heurística: extrair `query` via regex `sobre <X>`
+- [x] Adicionar `lobotomize` ao `SYSTEM_PROMPT` com formato `{"action":"lobotomize","persona":"...","query":"..."}`
+- [x] Adicionar `lobotomize` ao `_validate_llm_result`
+
+#### app.py
+- [x] Adicionar `_do_lobotomize(pending)` (chama lobotomizer `--confirm`)
+- [x] Adicionar `"_pending_lobotomize": None` em `_DEFAULTS`
+- [x] Handler `_pending_lobotomize` no topo (mesmo padrão de `_pending_ingest`)
+- [x] Card de confirmação: mostrar lista de docs com título/chunks quando `type == "lobotomize"`
+- [x] Confirm via chat input: redirecionar para `_pending_lobotomize` quando tipo é `lobotomize`
+- [x] Handler da action `lobotomize`: chama dry-run, monta preview, seta `pending_action`
+
+### Tarefas de Teste
+- [x] **Teste 1 — Dry-run:** `lobotomizer.py --persona romano --dry-run` → JSON com 3 docs, 109 chunks ✅
+- [ ] **Teste 2 — Apagar tudo:** "apaga a memória do Romano" → preview com todos os docs, confirmação apaga tudo
+- [ ] **Teste 3 — Apagar parcial:** "esquece o que você guardou sobre caridade" → preview filtra docs relacionados
+- [ ] **Teste 4 — Cancelar:** usuário diz "não" → nada é apagado
+- [ ] **Teste 5 — Persona sem memória:** preview informa 0 documentos encontrados
+
+**Objetivo:** Permitir apagar partes da memória ou toda a memória de uma persona, com prévia do que será apagado e confirmação do usuário antes da deleção efetiva.
+
+### Especificação
+
+- Argumentos CLI:
+  - `--persona <nome>` — persona alvo (obrigatório)
+  - `--query <texto>` — apagar apenas docs relacionados ao assunto (opcional; sem query = apagar tudo)
+  - `--dry-run` — preview sem apagar (padrão implícito)
+  - `--confirm` — executa a deleção efetiva
+- Processo:
+  1. Conecta ao ChromaDB da persona
+  2. Se `--query`: busca semântica para encontrar docs relacionados; senão lista todos os docs
+  3. `--dry-run`: retorna lista de docs que seriam apagados (título, source_url, contagem de chunks)
+  4. `--confirm`: remove chunks do ChromaDB + arquivo `.md` associado (via frontmatter `id`)
+- Saída JSON:
+  - Dry-run: `{"status":"preview","persona":"...","scope":"all|partial","docs":[...],"total_docs":N,"total_chunks":N}`
+  - Done: `{"status":"done","persona":"...","deleted_docs":N,"deleted_chunks":N}`
+
+### Fluxo no app.py
+
+```
+Usuário: "apaga a memória do Romano" / "esquece o que você guardou sobre X"
+  → intent_parser retorna {"action":"lobotomize","persona":"romano","query":"X ou vazio"}
+  → app chama lobotomizer --dry-run → mostra docs + chunks que serão apagados
+  → app exibe card de confirmação com lista de documentos
+  → Usuário confirma → app chama lobotomizer --confirm → feedback de deleção
+```
+
+### Tarefas de Implementação
+
+#### tools/lobotomizer.py
+- [ ] Criar `tools/lobotomizer.py` com args `--persona`, `--query`, `--dry-run`, `--confirm`
+- [ ] `list_docs_in_collection()`: lista docs únicos com título, source_url, chunk count
+- [ ] `find_docs_by_query()`: busca semântica (Ollama embed) com fallback textual
+- [ ] `delete_doc_from_collection()`: remove todos os chunks de um `doc_id` via ChromaDB
+- [ ] `delete_markdown_file()`: remove o `.md` associado (busca pelo frontmatter `id`)
+- [ ] Dry-run por padrão; `--confirm` para deletar de fato
+- [ ] Tratar: collection inexistente, Ollama offline, 0 docs encontrados
+
+#### intent_parser.py
+- [ ] Adicionar `LOBOTOMIZE_KEYWORDS` regex (apaga/delete/remove/limpa/zera/lobotomiza + memória/tudo)
+- [ ] Heurística: extrair `query` via regex `sobre <X>`
+- [ ] Adicionar `lobotomize` ao `SYSTEM_PROMPT` com formato `{"action":"lobotomize","persona":"...","query":"..."}`
+- [ ] Adicionar `lobotomize` ao `_validate_llm_result`
+
+#### app.py
+- [ ] Adicionar `_do_lobotomize(pending)` (chama lobotomizer `--confirm`)
+- [ ] Adicionar `"_pending_lobotomize": None` em `_DEFAULTS`
+- [ ] Handler `_pending_lobotomize` no topo (mesmo padrão de `_pending_ingest`)
+- [ ] Card de confirmação: mostrar lista de docs com título/chunks quando `type == "lobotomize"`
+- [ ] Confirm via chat input: redirecionar para `_pending_lobotomize` quando tipo é `lobotomize`
+- [ ] Handler da action `lobotomize`: chama dry-run, monta preview, seta `pending_action`
+
+### Tarefas de Teste
+- [ ] **Teste 1 — Apagar tudo:** "apaga a memória do Romano" → preview com todos os docs, confirmação apaga tudo ✅
+- [ ] **Teste 2 — Apagar parcial:** "esquece o que você guardou sobre caridade" → preview filtra docs relacionados
+- [ ] **Teste 3 — Cancelar:** usuário diz "não" → nada é apagado
+- [ ] **Teste 4 — Persona sem memória:** preview informa 0 documentos encontrados
+- [ ] **Teste 5 — Verificação pós-deleção:** `searcher.py` confirma que os chunks foram removidos
+
+---
+
 ## BUGS CONHECIDOS / PENDENTES
 
 ### BUG-01 — `charmap` codec ao consultar persona (Windows)

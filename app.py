@@ -60,6 +60,7 @@ _DEFAULTS: dict = {
     "chat_history": [],
     "pending_action": None,
     "_pending_ingest": None,
+    "_pending_lobotomize": None,
     "active_persona": "",
     "pipeline_running": False,
     # Contexto da última ação (teach/search_web) para uso em perguntas de acompanhamento
@@ -447,6 +448,32 @@ def _do_ingest(pending: dict) -> None:
         )
 
 
+def _do_lobotomize(pending: dict) -> None:
+    """Executa a deleção efetiva de memória após confirmação do usuário."""
+    persona = pending["persona"]
+    query = pending.get("query", "").strip()
+    scope_msg = f" sobre **\"{query}\"**" if query else ""
+
+    params = [str(TOOLS_DIR / "lobotomizer.py"), "--persona", persona, "--confirm"]
+    if query:
+        params += ["--query", query]
+
+    with st.status(f"🗑️ Apagando memória{scope_msg} de **{persona}**...", expanded=True) as ps:
+        ps.update(label=f"🗑️ Removendo documentos...")
+        result = run_tool(*params, timeout=120)
+
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha ao apagar memória: {result['error']}")
+    else:
+        n_docs = result.get("deleted_docs", 0)
+        n_chunks = result.get("deleted_chunks", 0)
+        chat_add(
+            "assistant",
+            f"🗑️ Memória{scope_msg} de **{persona}** apagada: "
+            f"**{n_docs}** documento(s) e **{n_chunks}** fragmento(s) removido(s).",
+        )
+
+
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
@@ -616,6 +643,11 @@ if st.session_state.get("_pending_ingest"):
     st.session_state.pipeline_running = False
     st.rerun()
 
+if st.session_state.get("_pending_lobotomize"):
+    _lobo_action = st.session_state.pop("_pending_lobotomize")
+    _do_lobotomize(_lobo_action)
+    st.rerun()
+
 # ---------------------------------------------------------------------------
 # Card de confirmação pendente
 # ---------------------------------------------------------------------------
@@ -626,40 +658,82 @@ if st.session_state.pending_action:
     source = pending["source_label"]
     preview = pending["preview"]
 
-    with st.chat_message("assistant"):
-        st.markdown(
-            f"**Conteúdo obtido de `{source}` para a memória de {persona_p}:**\n\n"
-            f"```\n{preview[:400]}\n```\n\n"
-            f"**Deseja guardar isso na memória?**"
-        )
-        c1, c2, _ = st.columns([1, 1, 5])
-        with c1:
-            if st.button(
-                "✅ Sim, guardar",
-                type="primary",
-                key="confirm_yes",
-                disabled=st.session_state.pipeline_running,
-            ):
-                action = st.session_state.pending_action
-                st.session_state.pending_action = None
-                st.session_state.pipeline_running = True
-                chat_add("user", "Sim, guardar.")
-                st.session_state["_pending_ingest"] = action
-                st.rerun()
-        with c2:
-            if st.button(
-                "❌ Não",
-                key="confirm_no",
-                disabled=st.session_state.pipeline_running,
-            ):
-                st.session_state.pending_action = None
-                chat_add("user", "Não, descartar.")
-                chat_add(
-                    "assistant",
-                    "Ok, não indexei. O conteúdo bruto permanece em `data/raw/` "
-                    "caso queira recuperar depois.",
-                )
-                st.rerun()
+    if pending.get("type") == "lobotomize":
+        # Card especial para confirmação de deleção de memória
+        docs = pending.get("docs", [])
+        query = pending.get("query", "")
+        scope_msg = f" sobre **\"{query}\"**" if query else ""
+        doc_lines = []
+        for d in docs[:10]:
+            line = f"- **{d['title']}** ({d['chunks']} fragmento(s))"
+            if d.get("source_url"):
+                line += f" — [{d['source_url'][:60]}...]({d['source_url']})"
+            doc_lines.append(line)
+        if len(docs) > 10:
+            doc_lines.append(f"- _(e mais {len(docs) - 10} documento(s)...)_")
+        doc_list = "\n".join(doc_lines) if doc_lines else "_(nenhum documento listado)_"
+        total_chunks = sum(d.get("chunks", 0) for d in docs)
+
+        with st.chat_message("assistant"):
+            st.markdown(
+                f"⚠️ **Você está prestes a apagar a memória{scope_msg} de {persona_p}.**\n\n"
+                f"**Documentos que serão removidos ({len(docs)}) — {total_chunks} fragmento(s) total:**\n\n"
+                f"{doc_list}\n\n"
+                f"**Essa ação é irreversível. Confirma?**"
+            )
+            c1, c2, _ = st.columns([1, 1, 5])
+            with c1:
+                if st.button(
+                    "🗑️ Sim, apagar",
+                    type="primary",
+                    key="lobo_confirm_yes",
+                ):
+                    action = st.session_state.pending_action
+                    st.session_state.pending_action = None
+                    chat_add("user", "Sim, apagar.")
+                    st.session_state["_pending_lobotomize"] = action
+                    st.rerun()
+            with c2:
+                if st.button("❌ Cancelar", key="lobo_confirm_no"):
+                    st.session_state.pending_action = None
+                    chat_add("user", "Cancelar.")
+                    chat_add("assistant", "Ok, não apaguei nada. A memória permanece intacta.")
+                    st.rerun()
+    else:
+        with st.chat_message("assistant"):
+            st.markdown(
+                f"**Conteúdo obtido de `{source}` para a memória de {persona_p}:**\n\n"
+                f"```\n{preview[:400]}\n```\n\n"
+                f"**Deseja guardar isso na memória?**"
+            )
+            c1, c2, _ = st.columns([1, 1, 5])
+            with c1:
+                if st.button(
+                    "✅ Sim, guardar",
+                    type="primary",
+                    key="confirm_yes",
+                    disabled=st.session_state.pipeline_running,
+                ):
+                    action = st.session_state.pending_action
+                    st.session_state.pending_action = None
+                    st.session_state.pipeline_running = True
+                    chat_add("user", "Sim, guardar.")
+                    st.session_state["_pending_ingest"] = action
+                    st.rerun()
+            with c2:
+                if st.button(
+                    "❌ Não",
+                    key="confirm_no",
+                    disabled=st.session_state.pipeline_running,
+                ):
+                    st.session_state.pending_action = None
+                    chat_add("user", "Não, descartar.")
+                    chat_add(
+                        "assistant",
+                        "Ok, não indexei. O conteúdo bruto permanece em `data/raw/` "
+                        "caso queira recuperar depois.",
+                    )
+                    st.rerun()
 
 # ---------------------------------------------------------------------------
 # Entrada do usuário
@@ -687,16 +761,25 @@ if st.session_state.pending_action:
     if first in CONFIRM_SET:
         action = st.session_state.pending_action
         st.session_state.pending_action = None
-        st.session_state.pipeline_running = True
-        _do_ingest(action)
-        st.session_state.pipeline_running = False
+        if action.get("type") == "lobotomize":
+            chat_add("user", "Sim, apagar.")
+            st.session_state["_pending_lobotomize"] = action
+        else:
+            st.session_state.pipeline_running = True
+            chat_add("user", "Sim, guardar.")
+            st.session_state["_pending_ingest"] = action
         st.rerun()
     elif first in REJECT_SET:
+        pending_type = st.session_state.pending_action.get("type", "teach")
         st.session_state.pending_action = None
-        chat_add(
-            "assistant",
-            "Ok, descartei. Conteúdo bruto permanece em `data/raw/` para referência futura.",
-        )
+        chat_add("user", "Não.")
+        if pending_type == "lobotomize":
+            chat_add("assistant", "Ok, não apaguei nada. A memória permanece intacta.")
+        else:
+            chat_add(
+                "assistant",
+                "Ok, descartei. Conteúdo bruto permanece em `data/raw/` para referência futura.",
+            )
         st.rerun()
     else:
         # Novo comando enquanto havia pendência — cancela e processa novo comando
@@ -956,6 +1039,69 @@ if action == "summarize_memory":
             "subject": subject,
             "last_action": "summarize_memory",
         }
+    st.rerun()
+
+# lobotomize — apagar memória total ou parcial de uma persona
+if action == "lobotomize":
+    persona_to_use = intent_persona or active_persona
+    query = (intent.get("query") or "").strip()
+
+    if not persona_to_use:
+        chat_add(
+            "assistant",
+            "❓ Qual persona devo lobotomizar?\n\n"
+            "Exemplo: `Apaga a memória do Romano` ou `Esquece o que você guardou sobre caridade para o Romano`",
+        )
+        st.rerun()
+
+    scope_msg = f" sobre **\"{query}\"**" if query else ""
+    with st.spinner(f"Verificando memória{scope_msg} de **{persona_to_use}**..."):
+        params = [str(TOOLS_DIR / "lobotomizer.py"), "--persona", persona_to_use, "--dry-run"]
+        if query:
+            params += ["--query", query]
+        result = run_tool(*params, timeout=60)
+
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha ao verificar memória: {result['error']}")
+        st.rerun()
+
+    docs = result.get("docs", [])
+    total_docs = result.get("total_docs", 0)
+    total_chunks = result.get("total_chunks", 0)
+
+    if total_docs == 0:
+        chat_add(
+            "assistant",
+            f"ℹ️ Nenhum documento encontrado na memória de **{persona_to_use}**{scope_msg}. Nada para apagar.",
+        )
+        st.rerun()
+
+    # Montar lista de docs para preview
+    doc_lines = []
+    for d in docs[:10]:
+        line = f"- **{d['title']}** ({d['chunks']} fragmento(s))"
+        if d.get("source_url"):
+            line += f" — [{d['source_url'][:60]}...]({d['source_url']})"
+        doc_lines.append(line)
+    if len(docs) > 10:
+        doc_lines.append(f"- _(e mais {len(docs) - 10} documento(s)...)_")
+    doc_list = "\n".join(doc_lines)
+
+    chat_add(
+        "assistant",
+        f"🔍 Encontrei **{total_docs}** documento(s) com **{total_chunks}** fragmento(s) "
+        f"na memória de **{persona_to_use}**{scope_msg}:\n\n{doc_list}\n\n"
+        f"⚠️ **Tem certeza que deseja apagar? Essa ação é irreversível.**\n"
+        f"Responda **sim** para confirmar ou **não** para cancelar.",
+    )
+    st.session_state.pending_action = {
+        "type": "lobotomize",
+        "persona": persona_to_use,
+        "query": query,
+        "docs": docs,
+        "source_label": f"Memória de {persona_to_use}{scope_msg}",
+        "preview": f"{total_docs} doc(s), {total_chunks} chunks",
+    }
     st.rerun()
 
 # ask

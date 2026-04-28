@@ -64,6 +64,14 @@ SEARCH_WEB_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Detecta pedidos de apagar memória (intent lobotomize)
+LOBOTOMIZE_KEYWORDS = re.compile(
+    r"\b(lobotomiz[ae]r?)\b"
+    r"|\b(apag[ao]?|delet[ao]?|remov[ao]?|limp[ao]?|zer[ao]?|esquecer?)\b.{0,60}"
+    r"\b(mem[oó]ri[ao]s?|o que (?:voc[eê]|vc|tu) (?:guardou|salvou|sabe|aprendeu)|tudo(?:\s+que)?|dados?)\b",
+    re.IGNORECASE,
+)
+
 # Detecta perguntas sobre o que foi guardado/salvo na memória (intent summarize_memory)
 SUMMARIZE_KEYWORDS = re.compile(
     r"\b(o que (você|vc|tu) guardou|o que foi (guardado|salvo)|o que (você|vc) salvou|oq vc guardou|o que voce guardou|o que você guardou)\b",
@@ -81,8 +89,9 @@ Possíveis ações:
 - "reject": usuário cancelou uma ação anterior (disse não, cancela, desiste, etc.).
 - "create_persona": usuário quer criar uma nova persona/assistente/agente. Extraia o nome e a descrição.
 - "search_web": usuário quer buscar algo na internet/web para guardar na memória. Extraia a query e a persona.
- - "summarize_memory": usuário quer um resumo do que está salvo na memória para uma persona/assunto. Extraia persona e assunto.
- - "unknown": não foi possível identificar a intenção.
+- "summarize_memory": usuário quer um resumo do que está salvo na memória para uma persona/assunto. Extraia persona e assunto.
+- "lobotomize": usuário quer apagar memória de uma persona (total ou parcial). Extraia persona e query (assunto a apagar, ou vazio para apagar tudo).
+- "unknown": não foi possível identificar a intenção.
 
 Formato de saída por ação:
 teach:          {"action":"teach",          "persona":"<nome>", "url":"<url>", "note":"<nota>"}
@@ -92,6 +101,7 @@ confirm:        {"action":"confirm"}
 reject:         {"action":"reject"}
 create_persona: {"action":"create_persona", "name":"<nome_slug>", "description":"<descrição completa>"}
 search_web:     {"action":"search_web",     "persona":"<nome>", "query":"<termos de busca limpos>"}
+lobotomize:     {"action":"lobotomize",     "persona":"<nome>", "query":"<assunto ou vazio para apagar tudo>"}
 unknown:        {"action":"unknown",        "raw_message":"<mensagem>", "suggestion":"<sugestão>"}
 
 Regras:
@@ -191,6 +201,12 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         subject = m.group(1).strip() if m else ""
         return {"action": "summarize_memory", "persona": persona, "subject": subject, "source": "heuristic"}
 
+    # Lobotomize — apagar memória (total ou parcial)
+    if LOBOTOMIZE_KEYWORDS.search(message):
+        m = re.search(r"\b(?:sobre|acerca de|de|sobre a|sobre o)\s+([\w\s\-]+?)(?:\s+(?:para|do|da|de)\s+\w+)?[.!?]?$", message, re.IGNORECASE)
+        query = m.group(1).strip() if m else ""
+        return {"action": "lobotomize", "persona": persona, "query": query, "source": "heuristic"}
+
     # URL present + teach keyword → teach
     if url and TEACH_KEYWORDS.search(message):
         return {"action": "teach", "persona": persona, "url": url, "note": "", "source": "heuristic"}
@@ -233,6 +249,11 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
     if action == "summarize_memory":
         result.setdefault("persona", "")
         result.setdefault("subject", "")
+        return result
+
+    if action == "lobotomize":
+        result.setdefault("persona", "")
+        result.setdefault("query", "")
         return result
 
     if action == "teach":
