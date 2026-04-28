@@ -57,6 +57,12 @@ CREATE_PERSONA_KEYWORDS = re.compile(
     r"\b(cria|criar|nova|novo|adiciona|adicione|cadastra|cadastre)\b.{0,30}\b(persona|assistente|agente)\b",
     re.IGNORECASE,
 )
+SEARCH_WEB_KEYWORDS = re.compile(
+    r"\b(pesquisa|pesquisar|busca|buscar|procura|procurar|googl[ae]|search)\b.{0,50}"
+    r"\b(internet|web|online|net|google|bing|duckduckgo)\b"
+    r"|\b(busca|pesquisa|procura)\b.{0,40}\b(sobre|por|a respeito de)\b",
+    re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """Você é um classificador de intenções para um sistema de memória de IA.
 O usuário envia um comando em linguagem natural. Retorne SOMENTE um JSON válido, sem markdown, sem explicações.
@@ -68,6 +74,7 @@ Possíveis ações:
 - "confirm": usuário confirmou uma ação anterior (disse sim, pode, ok, confirma, etc.).
 - "reject": usuário cancelou uma ação anterior (disse não, cancela, desiste, etc.).
 - "create_persona": usuário quer criar uma nova persona/assistente/agente. Extraia o nome e a descrição.
+- "search_web": usuário quer buscar algo na internet/web para guardar na memória. Extraia a query e a persona.
 - "unknown": não foi possível identificar a intenção.
 
 Formato de saída por ação:
@@ -77,12 +84,14 @@ list:           {"action":"list",           "persona":"<nome ou vazio>"}
 confirm:        {"action":"confirm"}
 reject:         {"action":"reject"}
 create_persona: {"action":"create_persona", "name":"<nome_slug>", "description":"<descrição completa>"}
+search_web:     {"action":"search_web",     "persona":"<nome>", "query":"<termos de busca limpos>"}
 unknown:        {"action":"unknown",        "raw_message":"<mensagem>", "suggestion":"<sugestão>"}
 
 Regras:
 - Para create_persona: "name" deve ser lowercase, sem acentos, sem espaços (use _ ou -). Extraia a descrição/função da persona diretamente da mensagem do usuário.
-- persona (em teach/ask/list) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
-- Se a ação for "teach" mas não houver URL na mensagem, retorne "unknown".
+- Para search_web: "query" deve ser os termos de busca limpos (sem "na internet", "na web", etc.). Ex: "pesquisa sobre Ana Estela Haddad na web para o Romano" → query="Ana Estela Haddad".
+- persona (em teach/ask/list/search_web) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
+- Se a ação for "teach" mas não houver URL na mensagem, verifique se é search_web antes de retornar unknown.
 - Retorne APENAS o JSON. Nenhum outro texto."""
 
 
@@ -156,6 +165,19 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         slug = re.sub(r"[^a-z0-9_-]", "_", raw_name.lower().strip()) if raw_name else ""
         return {"action": "create_persona", "name": slug, "description": message.strip(), "source": "heuristic"}
 
+    # Search web (sem URL na mensagem, mas com palavras de busca na internet)
+    if SEARCH_WEB_KEYWORDS.search(message) and not url_match:
+        _STRIP = re.compile(
+            r"\b(pesquisa[rr]?|busca[rr]?|procura[rr]?|googl[ae]r?|search"
+            r"|na internet|na web|online|na net|no google|no bing|no duckduckgo"
+            r"|e guarda|e salva|na mem[oó]ria do?a?\s*\w*"
+            r"|do\b|da\b|para o\b|para a\b|pra o\b|pra a\b)\b",
+            re.IGNORECASE,
+        )
+        query = _STRIP.sub(" ", message).strip()
+        query = re.sub(r"\s{2,}", " ", query).strip()
+        return {"action": "search_web", "persona": persona, "query": query, "source": "heuristic"}
+
     # URL present + teach keyword → teach
     if url and TEACH_KEYWORDS.search(message):
         return {"action": "teach", "persona": persona, "url": url, "note": "", "source": "heuristic"}
@@ -188,6 +210,11 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
     if action == "create_persona":
         result.setdefault("name", "")
         result.setdefault("description", "")
+        return result
+
+    if action == "search_web":
+        result.setdefault("persona", "")
+        result.setdefault("query", message.strip())
         return result
 
     if action == "teach":

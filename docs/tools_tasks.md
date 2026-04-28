@@ -1328,6 +1328,7 @@ app.py (Streamlit — chat único, sem abas)
 | 14 | `preflight.py` — Confirmação Contextual | ✅ Absorvida pelo `app.py` (chat confirm/reject) |
 | 15 | `site_analyzer.py` — Scraping via browser + visão | ✅ Concluída |
 | 16 | Chat UI refactor + `create_persona` + `--description` | ✅ Concluída |
+| 17 | UI fixes + tema Retro + Google→DuckDuckGo | ✅ Concluída |
 | Final | Empacotamento e Distribuição | ⬜ Pendente |
 
 ---
@@ -1388,4 +1389,58 @@ app.py (Streamlit — chat único, sem abas)
 - `encoding="utf-8"` em ambos os subprocess calls.
 
 **Status:** ✅ Resolvido
+
+---
+
+## FASE 17 — UI Fixes + Tema Retro + Google→DuckDuckGo ✅ Concluída
+
+### 17.1 — BUG-02: Google CAPTCHA ao tentar scraping de busca
+- [x] **Causa:** `site_analyzer.py` tentava abrir `google.com/search?q=...` via Playwright → Google detecta headless e exibe CAPTCHA
+- [x] **Fix:** Em `app.py`, no handler `teach`, interceptar URLs `google.*/search` antes de chamar `prepare_url_batch()`:
+  - Extrai o parâmetro `q=` via `urllib.parse`
+  - Redireciona para `https://html.duckduckgo.com/html/?q=<query>` (versão HTML estática, sem JS, sem bloqueio)
+  - Notifica o usuário no chat sobre o redirecionamento
+- [x] **Cobertura futura:** Outros mecanismos de busca (Bing, Yahoo) podem ser adicionados com o mesmo padrão
+
+### 17.2 — BUG-03: Tema Escuro não aplicava em chat input e file uploader
+- [x] **Causa:** Faltavam seletores CSS para os componentes `stChatInput` (barra de digitação no rodapé) e `stFileUploader` (dropzone de upload)
+- [x] **Fix em `app_themes.py`** — adicionado ao `_CSS_ESCURO`:
+  - `[data-testid="stBottom"]`, `[data-testid="stBottomBlockContainer"]` → fundo escuro no rodapé fixo
+  - `[data-testid="stChatInput"]` e `textarea` dentro → fundo `surface`, texto claro, sem borda interna
+  - `[data-testid="stChatInput"] textarea::placeholder` → cor `text_muted`
+  - `[data-testid="stChatInputSubmitButton"] button` → cor `primary`
+  - `[data-testid="stFileUploader"]`, `[data-testid="stFileUploaderDropzone"]` → fundo escuro, borda escura, texto claro
+
+### 17.3 — BUG-04: Botão "Sim, guardar" permitia duplo clique
+- [x] **Causa:** Botão não tinha `disabled=` vinculado ao estado da pipeline
+- [x] **Fix em `app.py`:** `disabled=st.session_state.pipeline_running` nos botões "✅ Sim, guardar" e "❌ Não"
+- [x] Ao clicar "Sim", `pipeline_running = True` é setado e `st.rerun()` é chamado imediatamente → na próxima renderização os botões já estão desabilitados
+
+### 17.4 — BUG-05: Caixa de execução da pipeline abria na largura do botão "Sim"
+- [x] **Causa:** `_do_ingest()` (que contém `st.status(...)`) era chamado dentro de `with c1:` (coluna estreita [1, 1, 5])
+- [x] **Fix em `app.py`:** Padrão "deferred ingest":
+  - Ao clicar "Sim", armazena o `action` em `st.session_state["_pending_ingest"]` e chama `st.rerun()`
+  - No início do ciclo de renderização seguinte, antes de qualquer coluna, verifica `_pending_ingest`:
+    ```python
+    if st.session_state.get("_pending_ingest"):
+        _ingest_action = st.session_state.pop("_pending_ingest")
+        _do_ingest(_ingest_action)   # st.status() renderiza em largura total
+        st.session_state.pipeline_running = False
+        st.rerun()
+    ```
+  - O `st.status()` agora renderiza na largura total do chat
+
+### 17.5 — Tema Retro
+- [x] Adicionado `_RETRO` paleta (verde Matrix `#00FF41` sobre preto `#0D0D0D`) em `app_themes.py`
+- [x] `_CSS_RETRO` implementado com:
+  - Fonte monospace (`Courier New`) em toda a interface
+  - Scanlines sutis via `repeating-linear-gradient` no fundo
+  - Brilho verde (`text-shadow`) nos textos
+  - Bordas sem `border-radius` (estética terminal quadrada)
+  - Botões com efeito invertido ao hover (fundo verde, texto preto)
+  - Alerta com borda âmbar (`#FFB800`) à esquerda
+  - Code blocks em âmbar sobre preto
+  - Chat input e file uploader com estilo terminal
+- [x] Adicionado `"Retro": {"label": "📟 Retro", "css": _CSS_RETRO}` no dicionário `THEMES`
+- [x] Aparece no seletor de tema da sidebar
 

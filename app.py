@@ -59,6 +59,7 @@ _DEFAULTS: dict = {
     "theme": DEFAULT_THEME,
     "chat_history": [],
     "pending_action": None,
+    "_pending_ingest": None,
     "active_persona": "",
     "pipeline_running": False,
 }
@@ -574,6 +575,16 @@ for msg in st.session_state.chat_history:
         st.markdown(msg["text"])
 
 # ---------------------------------------------------------------------------
+# Ingest em tela cheia (executado fora de qualquer coluna — largura total)
+# ---------------------------------------------------------------------------
+
+if st.session_state.get("_pending_ingest"):
+    _ingest_action = st.session_state.pop("_pending_ingest")
+    _do_ingest(_ingest_action)
+    st.session_state.pipeline_running = False
+    st.rerun()
+
+# ---------------------------------------------------------------------------
 # Card de confirmação pendente
 # ---------------------------------------------------------------------------
 
@@ -591,16 +602,24 @@ if st.session_state.pending_action:
         )
         c1, c2, _ = st.columns([1, 1, 5])
         with c1:
-            if st.button("✅ Sim, guardar", type="primary", key="confirm_yes"):
+            if st.button(
+                "✅ Sim, guardar",
+                type="primary",
+                key="confirm_yes",
+                disabled=st.session_state.pipeline_running,
+            ):
                 action = st.session_state.pending_action
                 st.session_state.pending_action = None
                 st.session_state.pipeline_running = True
                 chat_add("user", "Sim, guardar.")
-                _do_ingest(action)
-                st.session_state.pipeline_running = False
+                st.session_state["_pending_ingest"] = action
                 st.rerun()
         with c2:
-            if st.button("❌ Não", key="confirm_no"):
+            if st.button(
+                "❌ Não",
+                key="confirm_no",
+                disabled=st.session_state.pipeline_running,
+            ):
                 st.session_state.pending_action = None
                 chat_add("user", "Não, descartar.")
                 chat_add(
@@ -737,6 +756,49 @@ if action == "teach":
         )
         st.rerun()
 
+    # Intercept search engine URLs → route to web_searcher
+    from tools.web_searcher import is_search_engine_url, extract_query_from_url
+    if is_search_engine_url(url):
+        _q = extract_query_from_url(url)
+        if _q:
+            chat_add(
+                "assistant",
+                f"🔍 URL de buscador detectada. Vou pesquisar **\"{_q}\"** via DuckDuckGo "
+                f"e visitar cada resultado com o Playwright (screenshots incluídos).",
+            )
+            with st.status(f"Buscando \"{_q}\"...", expanded=True) as ps:
+                _prog = st.empty()
+                result = run_tool_streaming(
+                    _prog,
+                    str(TOOLS_DIR / "web_searcher.py"),
+                    "--query", _q, "--persona", intent_persona,
+                    "--max-results", "5",
+                    timeout=600,
+                )
+                _prog.empty()
+            if is_error(result):
+                chat_add("assistant", f"❌ Falha na busca: {result['error']}")
+                st.rerun()
+            n = result.get("items_crawled", 0)
+            bid = result.get("batch_id", "")
+            preview = load_batch_preview(bid, intent_persona)
+            st.session_state.pending_action = {
+                "type": "teach_url",
+                "batch_id": bid,
+                "persona": intent_persona,
+                "source_label": f"web_search:{_q}",
+                "preview": preview,
+                "is_audio": False,
+            }
+            snippet = preview[:400].replace("\n", " ")
+            chat_add(
+                "assistant",
+                f"🔍 Pesquisa concluída — **{n} página(s)** visitada(s) com screenshots.\n\n"
+                f"**Preview:**\n> {snippet}\n\n"
+                f"**Quer salvar isso na memória de {intent_persona}?** Responda **sim** ou use os botões.",
+            )
+            st.rerun()
+
     with st.status(f"Preparando `{url}`...", expanded=True) as ps:
         result = prepare_url_batch(intent_persona, url, ps)
 
@@ -751,6 +813,54 @@ if action == "teach":
         f"Obtive o conteúdo de `{result['source_label']}` para a memória de **{result['persona']}**.\n\n"
         f"**Preview:**\n> {snippet}\n\n"
         f"**Quer salvar isso na memória?** Responda **sim** ou use os botões acima.",
+    )
+    st.rerun()
+
+# search_web
+if action == "search_web":
+    _query = (intent.get("query") or "").strip() or user_input
+    if not intent_persona:
+        chat_add(
+            "assistant",
+            "❓ Para qual persona devo guardar os resultados?\n\n"
+            "Exemplo: `Pesquisa sobre Ana Estela Haddad na web para o Romano`",
+        )
+        st.rerun()
+    chat_add(
+        "assistant",
+        f"🔍 Vou pesquisar **\"{_query}\"** no DuckDuckGo e visitar cada resultado "
+        f"com o Playwright (DOM + screenshots). Isso pode levar alguns minutos...",
+    )
+    with st.status(f"Buscando \"{_query}\"...", expanded=True) as ps:
+        _prog = st.empty()
+        result = run_tool_streaming(
+            _prog,
+            str(TOOLS_DIR / "web_searcher.py"),
+            "--query", _query, "--persona", intent_persona,
+            "--max-results", "5",
+            timeout=600,
+        )
+        _prog.empty()
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha na busca: {result['error']}")
+        st.rerun()
+    n = result.get("items_crawled", 0)
+    bid = result.get("batch_id", "")
+    preview = load_batch_preview(bid, intent_persona)
+    st.session_state.pending_action = {
+        "type": "teach_url",
+        "batch_id": bid,
+        "persona": intent_persona,
+        "source_label": f"web_search:{_query}",
+        "preview": preview,
+        "is_audio": False,
+    }
+    snippet = preview[:400].replace("\n", " ")
+    chat_add(
+        "assistant",
+        f"✅ Pesquisa concluída — **{n} página(s)** visitada(s) com screenshots.\n\n"
+        f"**Preview:**\n> {snippet}\n\n"
+        f"**Quer salvar isso na memória de {intent_persona}?** Responda **sim** ou use os botões.",
     )
     st.rerun()
 
