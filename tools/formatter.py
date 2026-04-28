@@ -87,14 +87,15 @@ def load_config() -> dict[str, Any]:
 # Metadata extraction via LLM
 # ---------------------------------------------------------------------------
 
-_METADATA_SYSTEM_PROMPT_AUDIO = """Você é um assistente que analisa transcrições de áudio espiritual/religioso.
+_METADATA_SYSTEM_PROMPT_AUDIO = """Você é um assistente que analisa transcrições de áudio/vídeo.
 Dado um trecho de transcrição, extraia as seguintes informações em JSON válido:
-- tags: lista de 3 a 7 palavras-chave em snake_case (ex: mediunidade, formacao_moral, caridade)
-- summary: resumo em 1-2 frases em português descrevendo o tema principal
-- speaker_tone: tom do palestrante (ex: didático, reflexivo, amoroso, incisivo)
+- tags: lista de 5 a 12 palavras-chave em snake_case cobrindo TODOS os temas principais mencionados (ex: saude_digital, sus, prouni, politicas_publicas, transformacao_digital)
+- summary: resumo em 2-3 frases em português descrevendo os PRINCIPAIS temas abordados (não apenas o início do trecho)
+- speaker_tone: tom do palestrante (ex: didático, reflexivo, amoroso, incisivo, técnico, narrativo)
 
+IMPORTANTE: as tags devem refletir TODOS os assuntos relevantes do trecho, não apenas o primeiro tema mencionado.
 Responda APENAS com JSON, sem texto adicional. Exemplo:
-{"tags": ["mediunidade", "formacao_moral"], "summary": "Reunião sobre...", "speaker_tone": "didático"}"""
+{"tags": ["saude_digital", "sus", "prouni", "transformacao_digital"], "summary": "Palestrante discute X e Y...", "speaker_tone": "reflexivo"}"""
 
 _METADATA_SYSTEM_PROMPT_TEXT = """Você é um assistente que analisa textos web, artigos e documentos.
 Dado um trecho de texto, extraia as seguintes informações em JSON válido:
@@ -134,8 +135,20 @@ def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any], source_type: st
     except ImportError:
         raise RuntimeError("ollama SDK não instalado")
 
-    # Use first ~3000 chars as sample (enough context, fast response)
-    sample = text_sample[:3000].strip()
+    # Amostra inteligente: início + meio + fim (cobre toda a extensão do conteúdo)
+    max_sample = 7000
+    n = len(text_sample)
+    if n <= max_sample:
+        sample = text_sample.strip()
+    else:
+        # Divide em 3 partes iguais e pega um terço de cada
+        third = max_sample // 3
+        start_part = text_sample[:third].strip()
+        mid_start = n // 2 - third // 2
+        mid_part = text_sample[mid_start: mid_start + third].strip()
+        end_part = text_sample[-third:].strip()
+        sample = f"{start_part}\n\n[...trecho do meio...]\n\n{mid_part}\n\n[...trecho final...]\n\n{end_part}"
+    sample = sample[:max_sample]  # garantia de limite
 
     # Choose prompt based on content origin
     # website, text_file, pdf_file, image_file all use the text/document prompt

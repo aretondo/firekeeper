@@ -278,8 +278,11 @@ def ingest(file_path: Path, collection_name: str, cfg: dict[str, Any]) -> dict[s
 
     log_stderr(f"doc_id={doc_id} chunks={len(chunks)} backend={cfg['embedding_backend']}")
 
-    # Embed
-    embeddings = embed_texts(chunks, cfg)
+    # Embed com prefixo de título para melhorar retrieval (especialmente transcrições em 1ª pessoa).
+    # O texto armazenado no ChromaDB é o chunk original (legível); o embedding inclui o título
+    # para que queries com o nome do palestrante/tema encontrem os chunks mesmo sem menção explícita.
+    embed_inputs = [f"{title}\n\n{chunk}" for chunk in chunks]
+    embeddings = embed_texts(embed_inputs, cfg)
 
     # Prepare ChromaDB upsert
     collection = get_collection(cfg["chromadb_path"], collection_name)
