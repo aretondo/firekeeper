@@ -73,6 +73,8 @@ def load_config() -> dict[str, Any]:
         "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
         "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
+        # QA defaults
+        "qa_top_k": int(os.getenv("QA_TOP_K", "5")),
     }
 
 
@@ -262,14 +264,20 @@ Exemplos:
     )
     parser.add_argument("--persona", required=True, help="Nome da persona")
     parser.add_argument("--question", required=True, help="Pergunta a responder")
-    parser.add_argument("--top-k", type=int, default=5, help="Número de chunks a recuperar (padrão: 5)")
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Número de chunks a recuperar (se omisso, usa QA_TOP_K do .env)",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     cfg = load_config()
-    result = answer(args.persona, args.question, args.top_k, cfg)
+    top_k = args.top_k if args.top_k is not None else cfg.get("qa_top_k", 5)
+    result = answer(args.persona, args.question, top_k, cfg)
     emit(result)
 
 

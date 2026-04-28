@@ -62,10 +62,18 @@ _DEFAULTS: dict = {
     "_pending_ingest": None,
     "active_persona": "",
     "pipeline_running": False,
+    # Contexto da última ação (teach/search_web) para uso em perguntas de acompanhamento
+    "memory_context": {},
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
+
+# Default persona: prefer proadi-susi when no persona has been chosen yet
+if not st.session_state.active_persona:
+    _proadi = ROOT / "personas" / "proadi-susi.md"
+    if _proadi.exists():
+        st.session_state.active_persona = "proadi-susi"
 
 apply_theme(st.session_state.theme)
 
@@ -410,8 +418,18 @@ def prepare_upload_batch(persona: str, uploaded_file, progress_status) -> dict:
     }
 
 
-def chat_add(role: str, text: str) -> None:
-    st.session_state.chat_history.append({"role": role, "text": text})
+def chat_add(role: str, text: str, sources: list[dict] | None = None) -> None:
+    """Adiciona mensagem ao histórico de chat.
+
+    Args:
+        role:    'user' ou 'assistant'
+        text:    Texto em Markdown a exibir
+        sources: Lista de chunks/fontes para exibir no popover de fontes (opcional)
+    """
+    msg = {"role": role, "text": text}
+    if sources:
+        msg["sources"] = sources
+    st.session_state.chat_history.append(msg)
 
 
 def _do_ingest(pending: dict) -> None:
@@ -570,9 +588,23 @@ with st.sidebar:
 # Área de chat principal
 # ---------------------------------------------------------------------------
 
-for msg in st.session_state.chat_history:
+for idx, msg in enumerate(st.session_state.chat_history):
     with st.chat_message(msg["role"]):
         st.markdown(msg["text"])
+        if msg.get("sources"):
+            with st.popover(f"📄 Ver {len(msg['sources'])} trecho(s) consultado(s)"):
+                for i, s in enumerate(msg["sources"], start=1):
+                    title = s.get("title") or s.get("source_url") or Path(s.get("file", "")).stem or f"Trecho {i}"
+                    st.markdown(f"**Trecho {i} — {title}**")
+                    txt = (s.get("text") or s.get("snippet") or "").strip()
+                    if txt:
+                        st.write(txt)
+                    if s.get("source_url"):
+                        st.markdown(f"[Abrir fonte]({s.get('source_url')})")
+                    if s.get("file"):
+                        rel = _os.path.relpath(s.get("file"), str(ROOT))
+                        st.markdown(f"Arquivo: `{rel}` — Persona: **{s.get('persona','')}**")
+                    st.divider()
 
 # ---------------------------------------------------------------------------
 # Ingest em tela cheia (executado fora de qualquer coluna — largura total)
@@ -790,6 +822,13 @@ if action == "teach":
                 "preview": preview,
                 "is_audio": False,
             }
+            # Save memory context for follow-up questions
+            st.session_state.memory_context = {
+                "persona": intent_persona,
+                "subject": _q,
+                "batch_id": bid,
+                "last_action": "web_search",
+            }
             snippet = preview[:400].replace("\n", " ")
             chat_add(
                 "assistant",
@@ -807,6 +846,13 @@ if action == "teach":
         st.rerun()
 
     st.session_state.pending_action = result
+    # remember context (subject) for follow-up queries
+    st.session_state.memory_context = {
+        "persona": intent_persona,
+        "subject": url,
+        "batch_id": result.get("batch_id", ""),
+        "last_action": "teach_url",
+    }
     snippet = result["preview"][:400].replace("\n", " ")
     chat_add(
         "assistant",
@@ -855,6 +901,12 @@ if action == "search_web":
         "preview": preview,
         "is_audio": False,
     }
+    st.session_state.memory_context = {
+        "persona": intent_persona,
+        "subject": _query,
+        "batch_id": bid,
+        "last_action": "search_web",
+    }
     snippet = preview[:400].replace("\n", " ")
     chat_add(
         "assistant",
@@ -862,6 +914,48 @@ if action == "search_web":
         f"**Preview:**\n> {snippet}\n\n"
         f"**Quer salvar isso na memória de {intent_persona}?** Responda **sim** ou use os botões.",
     )
+    st.rerun()
+
+# summarize_memory — ask for a summary of what's stored about a subject
+if action == "summarize_memory":
+    persona_to_use = intent_persona or st.session_state.get("memory_context", {}).get("persona", "")
+    subject = (intent.get("subject") or "").strip() or st.session_state.get("memory_context", {}).get("subject", "")
+    if not persona_to_use:
+        chat_add(
+            "assistant",
+            "❓ Para qual persona devo consultar a memória e resumir? Exemplo: 'O que você guardou sobre X para o Romano?'",
+        )
+        st.rerun()
+
+    with st.spinner(f"Resumindo memória de **{persona_to_use}** sobre '{subject or '— (tudo)'}'..."):
+        params = [str(TOOLS_DIR / "memory_browser.py"), "--persona", persona_to_use]
+        if subject:
+            params += ["--query", subject]
+        params += ["--summarize"]
+        result = run_tool(*params, timeout=60)
+
+    if is_error(result):
+        chat_add("assistant", f"❌ Falha ao resumir memória: {result['error']}")
+    else:
+        summary = result.get("summary", "(sem resumo)")
+        matches = result.get("matches", [])
+        # If no matches for the specific persona+subject, try a cross-persona search
+        if subject and not matches:
+            with st.spinner(f"Nenhuma correspondência em {persona_to_use}. Buscando em todas as personas..."):
+                params_all = [str(TOOLS_DIR / "memory_browser.py"), "--persona", "all", "--query", subject, "--summarize"]
+                result_all = run_tool(*params_all, timeout=60)
+            if not is_error(result_all):
+                matches = result_all.get("matches", [])
+                summary = result_all.get("summary", summary)
+
+        text = f"**Resumo:**\n\n{summary}\n\n" + (f"_Encontradas {len(matches)} correspondência(s)._" if matches else "_Nenhuma correspondência encontrada._")
+        chat_add("assistant", text, sources=matches if matches else None)
+        # update context
+        st.session_state.memory_context = {
+            "persona": persona_to_use,
+            "subject": subject,
+            "last_action": "summarize_memory",
+        }
     st.rerun()
 
 # ask
@@ -874,24 +968,58 @@ if action == "ask":
         )
         st.rerun()
 
-    with st.spinner(f"Consultando memória de **{intent_persona}**..."):
-        result = run_tool(
-            str(TOOLS_DIR / "qa.py"),
-            "--persona", intent_persona,
-            "--question", question,
-            "--top-k", "5",
-            timeout=180,
-        )
+    # Fallback: if user asked what was 'guardado' (what was saved), prefer memory summary
+    q_lower = question.lower()
+    if re.search(r"\b(guardou|salvou|foi guardado|foi salvo)\b", q_lower):
+        persona_to_use = intent_persona or st.session_state.get("memory_context", {}).get("persona", "")
+        subject = st.session_state.get("memory_context", {}).get("subject", "")
+        if not persona_to_use:
+            chat_add("assistant", "❓ Para qual persona devo procurar?")
+            st.rerun()
+        with st.spinner(f"Resumindo memória de **{persona_to_use}** sobre '{subject or '— (tudo)'}'..."):
+            params = [str(TOOLS_DIR / "memory_browser.py"), "--persona", persona_to_use]
+            if subject:
+                params += ["--query", subject]
+            params += ["--summarize"]
+            result = run_tool(*params, timeout=60)
+        if is_error(result):
+            chat_add("assistant", f"❌ Falha ao resumir: {result['error']}")
+        else:
+            summary = result.get("summary", "(sem resumo)")
+            matches = result.get("matches", [])
+            if subject and not matches:
+                with st.spinner(f"Nenhuma correspondência em {persona_to_use}. Buscando em todas as personas..."):
+                    params_all = [str(TOOLS_DIR / "memory_browser.py"), "--persona", "all", "--query", subject, "--summarize"]
+                    result_all = run_tool(*params_all, timeout=60)
+                if not is_error(result_all):
+                    matches = result_all.get("matches", [])
+                    summary = result_all.get("summary", summary)
 
-    if is_error(result):
-        chat_add("assistant", f"❌ Erro na consulta: {result['error']}")
-    else:
-        answer = result.get("answer", "(sem resposta)")
-        sources = result.get("sources", [])
-        text = answer
-        if sources:
-            text += f"\n\n_Fontes: {len(sources)} trecho(s) consultado(s)._"
-        chat_add("assistant", text)
+            text = f"**Resumo:**\n\n{summary}\n\n" + (f"_Encontradas {len(matches)} correspondência(s)._" if matches else "_Nenhuma correspondência encontrada._")
+            chat_add("assistant", text, sources=matches if matches else None)
+        st.rerun()
+
+    with st.status(f"Consultando memória de **{intent_persona}**...", expanded=True) as _ask_status:
+        try:
+            from tools.reasoner import reason as _reason, load_config as _reason_cfg
+            _rcfg = _reason_cfg()
+            _ask_status.update(label="🔍 Buscando contexto relevante...")
+            result = _reason(persona=intent_persona, question=question, cfg=_rcfg)
+            _ask_status.update(label="✅ Resposta pronta", state="complete")
+            answer = result.get("answer", "(sem resposta)")
+            sources = result.get("sources", [])
+            steps = result.get("steps", [])
+            iterations = result.get("iterations", 1)
+            # Mostra quantas buscas foram feitas como dica contextual
+            search_steps = [s for s in steps if s.get("action") == "search"]
+            hint = ""
+            if search_steps:
+                queries = [s.get("query", "") for s in search_steps if s.get("query")]
+                hint = f"\n\n_Raciocínio: {iterations} iteração(ões) — buscas: {', '.join(f'`{q}`' for q in queries)}_"
+            chat_add("assistant", answer + hint, sources=sources if sources else None)
+        except Exception as exc:
+            _ask_status.update(label="❌ Falha no reasoner", state="error")
+            chat_add("assistant", f"❌ Erro na consulta: {exc}")
     st.rerun()
 
 # list

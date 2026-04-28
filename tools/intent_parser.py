@@ -64,6 +64,12 @@ SEARCH_WEB_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Detecta perguntas sobre o que foi guardado/salvo na memória (intent summarize_memory)
+SUMMARIZE_KEYWORDS = re.compile(
+    r"\b(o que (você|vc|tu) guardou|o que foi (guardado|salvo)|o que (você|vc) salvou|oq vc guardou|o que voce guardou|o que você guardou)\b",
+    re.IGNORECASE,
+)
+
 SYSTEM_PROMPT = """Você é um classificador de intenções para um sistema de memória de IA.
 O usuário envia um comando em linguagem natural. Retorne SOMENTE um JSON válido, sem markdown, sem explicações.
 
@@ -75,7 +81,8 @@ Possíveis ações:
 - "reject": usuário cancelou uma ação anterior (disse não, cancela, desiste, etc.).
 - "create_persona": usuário quer criar uma nova persona/assistente/agente. Extraia o nome e a descrição.
 - "search_web": usuário quer buscar algo na internet/web para guardar na memória. Extraia a query e a persona.
-- "unknown": não foi possível identificar a intenção.
+ - "summarize_memory": usuário quer um resumo do que está salvo na memória para uma persona/assunto. Extraia persona e assunto.
+ - "unknown": não foi possível identificar a intenção.
 
 Formato de saída por ação:
 teach:          {"action":"teach",          "persona":"<nome>", "url":"<url>", "note":"<nota>"}
@@ -178,6 +185,12 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         query = re.sub(r"\s{2,}", " ", query).strip()
         return {"action": "search_web", "persona": persona, "query": query, "source": "heuristic"}
 
+    # Summarize memory request (e.g. "o que vc guardou sobre Ana Estela Haddad?")
+    if SUMMARIZE_KEYWORDS.search(message):
+        m = re.search(r"\b(?:sobre|acerca de|sobre a|sobre o)\s+(.+)$", message, re.IGNORECASE)
+        subject = m.group(1).strip() if m else ""
+        return {"action": "summarize_memory", "persona": persona, "subject": subject, "source": "heuristic"}
+
     # URL present + teach keyword → teach
     if url and TEACH_KEYWORDS.search(message):
         return {"action": "teach", "persona": persona, "url": url, "note": "", "source": "heuristic"}
@@ -215,6 +228,11 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
     if action == "search_web":
         result.setdefault("persona", "")
         result.setdefault("query", message.strip())
+        return result
+
+    if action == "summarize_memory":
+        result.setdefault("persona", "")
+        result.setdefault("subject", "")
         return result
 
     if action == "teach":

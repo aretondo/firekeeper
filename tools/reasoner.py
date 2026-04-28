@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Multi-step ReAct reasoner (Reason + Act loop).
+
+Dado uma pergunta complexa, o reasoner decide iterativamente se precisa
+buscar mais informações na memória (ou na web) antes de formular a resposta.
+
+Fluxo (máx MAX_STEPS iterações):
+  1. LLM recebe a pergunta + contexto acumulado
+  2. LLM decide: {"action":"search","query":"..."} ou {"action":"answer","text":"..."}
+  3. Se "search": executa busca na memória (searcher), adiciona resultados ao contexto
+  4. Se "answer": retorna resposta final
+  5. Se atingir MAX_STEPS sem resposta: força resposta com contexto disponível
+
+Uso como módulo (a partir de app.py):
+    from tools.reasoner import reason, load_config
+    cfg = load_config()
+    result = reason(persona="proadi-susi", question="...", cfg=cfg)
+    # result: {"answer": "...", "sources": [...], "steps": [...], "iterations": N}
+
+CLI (para debug):
+    python tools/reasoner.py --persona proadi-susi --question "..."
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+STEP_NAME = "reasoner"
+MAX_STEPS = 5          # máximo de ciclos reason→act
+MAX_CHUNKS_PER_STEP = 4  # chunks por busca para não explodir o contexto
+MAX_CONTEXT_CHARS = 6000  # trunca contexto acumulado se ficar muito grande
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict[str, Any]:
+    root = Path(__file__).resolve().parent.parent
+    load_dotenv(root / ".env")
+    return {
+        "root": root,
+        "personas_dir": root / os.getenv("PERSONAS_DIR", "personas"),
+        "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+        "ollama_model": os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
+        "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
+        "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
+        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
+        "qa_top_k": int(os.getenv("QA_TOP_K", "5")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def log(msg: str) -> None:
+    print(f"[{STEP_NAME}] {msg}", file=sys.stderr)
+
+
+def emit(payload: dict[str, Any], exit_code: int = 0) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+    raise SystemExit(exit_code)
+
+
+def emit_error(message: str, exit_code: int = 1) -> None:
+    emit({"error": message, "step": STEP_NAME}, exit_code=exit_code)
+
+
+# ---------------------------------------------------------------------------
+# Persona loading
+# ---------------------------------------------------------------------------
+
+def _load_persona_prompt(persona: str, cfg: dict[str, Any]) -> str:
+    try:
+        import frontmatter
+        persona_file = cfg["personas_dir"] / f"{persona}.md"
+        post = frontmatter.load(str(persona_file))
+        content = post.content
+        if "## System Prompt" in content:
+            after = content.split("## System Prompt", 1)[1]
+            if "##" in after:
+                after = after[:after.index("##")]
+            sp = after.strip()
+            if sp:
+                return sp
+        return content.strip()
+    except Exception as exc:
+        log(f"Aviso: não consegui carregar persona '{persona}': {exc}")
+        return f"Você é o assistente {persona}."
+
+
+# ---------------------------------------------------------------------------
+# Memory search
+# ---------------------------------------------------------------------------
+
+def _search_memory(query: str, persona: str, top_k: int, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Busca chunks na memória via searcher.py."""
+    try:
+        from searcher import search, load_config as searcher_cfg
+        result = search(query, persona, top_k, cfg)
+        return result.get("results", [])
+    except Exception as exc:
+        log(f"Falha na busca de memória: {exc}")
+        return []
+
+
+def _format_chunks(chunks: list[dict[str, Any]], step_label: str) -> str:
+    if not chunks:
+        return f"[{step_label}] Nenhum resultado encontrado."
+    parts = []
+    for i, c in enumerate(chunks, 1):
+        title = c.get("title", "")
+        text = c.get("text", "").strip()[:600]
+        parts.append(f"[{step_label} / Trecho {i} — {title}]\n{text}")
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# ReAct prompt
+# ---------------------------------------------------------------------------
+
+_REACT_SYSTEM = """\
+Você é um assistente analítico especializado. Para responder perguntas complexas,
+você pode buscar fragmentos na memória antes de formular sua resposta final.
+
+Ferramentas disponíveis:
+- search_memory(query): busca fragmentos relevantes na memória do sistema
+
+Instruções:
+- Raciocine passo a passo. Se precisar de mais contexto, peça uma busca.
+- Quando tiver contexto suficiente, formule a resposta final.
+- Responda APENAS com JSON válido, sem markdown, sem texto fora do JSON.
+
+Formatos aceitos:
+  Para buscar mais contexto:
+    {"action": "search", "query": "termos de busca relevantes", "reasoning": "por que preciso disso"}
+  Para responder:
+    {"action": "answer", "text": "resposta completa e bem fundamentada"}
+
+Se após múltiplas buscas ainda não houver contexto suficiente, responda com
+o que você sabe + indique o que não foi encontrado na memória."""
+
+
+_REACT_USER_TEMPLATE = """\
+{persona_prompt}
+
+---
+
+Pergunta do usuário: {question}
+
+Contexto acumulado das buscas anteriores:
+{context_block}
+
+Com base no contexto acima, decida: precisa buscar mais informações ou já pode responder?
+Responda SOMENTE com JSON (sem nenhum outro texto)."""
+
+
+# ---------------------------------------------------------------------------
+# LLM call
+# ---------------------------------------------------------------------------
+
+def _call_llm(messages: list[dict[str, str]], cfg: dict[str, Any]) -> str:
+    try:
+        import ollama as ollama_sdk
+    except ImportError:
+        log("ollama SDK não instalado")
+        return ""
+    try:
+        resp = ollama_sdk.chat(
+            model=cfg["ollama_model"],
+            messages=messages,
+            options={"temperature": 0.3},
+        )
+        return resp["message"]["content"].strip()
+    except Exception as exc:
+        log(f"Ollama falhou: {exc}")
+        return ""
+
+
+def _parse_llm_json(raw: str) -> dict[str, Any]:
+    """Extrai JSON da resposta do LLM, mesmo que venha com markdown fences."""
+    text = raw.strip()
+    if "```" in text:
+        m = re.search(r"```(?:json)?\s*([\s\S]+?)```", text)
+        if m:
+            text = m.group(1).strip()
+    # Tenta encontrar o primeiro objeto JSON
+    start = text.find("{")
+    if start >= 0:
+        text = text[start:]
+        # Encontra fechamento do objeto
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    text = text[: i + 1]
+                    break
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Force-answer fallback
+# ---------------------------------------------------------------------------
+
+def _force_answer(
+    question: str,
+    persona_prompt: str,
+    context_parts: list[str],
+    cfg: dict[str, Any],
+) -> str:
+    """Força resposta final usando contexto acumulado, sem novo ciclo ReAct."""
+    context_block = "\n\n".join(context_parts) if context_parts else "(sem contexto disponível)"
+    if len(context_block) > MAX_CONTEXT_CHARS:
+        context_block = context_block[:MAX_CONTEXT_CHARS] + "\n\n[contexto truncado]"
+    messages = [
+        {"role": "system", "content": persona_prompt},
+        {
+            "role": "user",
+            "content": (
+                f"Com base nos trechos abaixo, responda à pergunta de forma completa.\n\n"
+                f"--- CONTEXTO ---\n{context_block}\n--- FIM ---\n\n"
+                f"Pergunta: {question}"
+            ),
+        },
+    ]
+    return _call_llm(messages, cfg)
+
+
+# ---------------------------------------------------------------------------
+# Main ReAct loop
+# ---------------------------------------------------------------------------
+
+def reason(
+    persona: str,
+    question: str,
+    cfg: dict[str, Any],
+    top_k: int | None = None,
+) -> dict[str, Any]:
+    """Executa o loop ReAct para responder a uma pergunta.
+
+    Retorna:
+        {
+          "answer": str,
+          "sources": list[dict],
+          "steps": list[dict],   # log de cada iteração
+          "iterations": int,
+        }
+    """
+    if top_k is None:
+        top_k = min(cfg.get("qa_top_k", 5), MAX_CHUNKS_PER_STEP)
+
+    persona_prompt = _load_persona_prompt(persona, cfg)
+    all_sources: list[dict[str, Any]] = []
+    context_parts: list[str] = []
+    steps: list[dict[str, Any]] = []
+    seen_queries: set[str] = set()
+
+    # Busca inicial automática com a pergunta original para já ter algum contexto
+    log(f"Busca inicial: '{question[:80]}'")
+    initial_chunks = _search_memory(question, persona, top_k, cfg)
+    if initial_chunks:
+        context_parts.append(_format_chunks(initial_chunks, "Busca inicial"))
+        all_sources.extend(initial_chunks)
+    seen_queries.add(question.lower()[:80])
+
+    for step_i in range(MAX_STEPS):
+        context_block = "\n\n".join(context_parts) if context_parts else "(nenhuma busca realizada ainda)"
+        if len(context_block) > MAX_CONTEXT_CHARS:
+            context_block = context_block[:MAX_CONTEXT_CHARS] + "\n\n[contexto truncado para caber no prompt]"
+
+        user_msg = _REACT_USER_TEMPLATE.format(
+            persona_prompt=persona_prompt,
+            question=question,
+            context_block=context_block,
+        )
+        messages = [
+            {"role": "system", "content": _REACT_SYSTEM},
+            {"role": "user", "content": user_msg},
+        ]
+
+        log(f"Iteração {step_i + 1}/{MAX_STEPS} — chamando LLM...")
+        raw = _call_llm(messages, cfg)
+        log(f"Resposta raw (200 chars): {raw[:200]!r}")
+
+        decision = _parse_llm_json(raw)
+        action = decision.get("action", "")
+        reasoning = decision.get("reasoning", "")
+
+        step_record: dict[str, Any] = {
+            "iteration": step_i + 1,
+            "action": action,
+            "reasoning": reasoning,
+        }
+
+        if action == "search":
+            query = (decision.get("query") or "").strip()
+            step_record["query"] = query
+            steps.append(step_record)
+
+            if not query:
+                log("LLM pediu busca mas não forneceu query — encerrando loop")
+                break
+
+            # Evitar busca duplicada
+            q_key = query.lower()[:80]
+            if q_key in seen_queries:
+                log(f"Query já buscada antes: '{query}' — forçando resposta")
+                break
+            seen_queries.add(q_key)
+
+            log(f"Buscando na memória: '{query}'")
+            chunks = _search_memory(query, persona, top_k, cfg)
+            found = len(chunks)
+            step_record["chunks_found"] = found
+
+            if chunks:
+                context_parts.append(_format_chunks(chunks, f"Busca {step_i + 1}: '{query}'"))
+                all_sources.extend(chunks)
+                log(f"  → {found} chunk(s) adicionado(s) ao contexto")
+            else:
+                context_parts.append(f"[Busca {step_i + 1}: '{query}'] Nenhum resultado.")
+                log(f"  → nenhum chunk encontrado para '{query}'")
+
+        elif action == "answer":
+            answer_text = (decision.get("text") or "").strip()
+            step_record["answer_length"] = len(answer_text)
+            steps.append(step_record)
+
+            if not answer_text:
+                log("LLM retornou 'answer' sem texto — forçando resposta com contexto")
+                answer_text = _force_answer(question, persona_prompt, context_parts, cfg)
+
+            log(f"Resposta final obtida após {step_i + 1} iteração(ões)")
+            return {
+                "answer": answer_text,
+                "sources": _dedup_sources(all_sources),
+                "steps": steps,
+                "iterations": step_i + 1,
+            }
+
+        else:
+            # JSON inesperado ou vazio — força resposta
+            log(f"Ação desconhecida '{action}' ou JSON inválido — forçando resposta")
+            step_record["raw"] = raw[:200]
+            steps.append(step_record)
+            break
+
+    # Esgotou iterações — força resposta com contexto disponível
+    log("MAX_STEPS atingido ou loop interrompido — forçando resposta final")
+    answer_text = _force_answer(question, persona_prompt, context_parts, cfg)
+    return {
+        "answer": answer_text,
+        "sources": _dedup_sources(all_sources),
+        "steps": steps,
+        "iterations": len(steps),
+    }
+
+
+def _dedup_sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    result = []
+    for c in chunks:
+        key = f"{c.get('doc_id', '')}_{c.get('chunk_index', 0)}"
+        if key not in seen:
+            seen.add(key)
+            result.append({
+                "title": c.get("title", ""),
+                "source_url": c.get("source_url", ""),
+                "chunk_index": c.get("chunk_index", 0),
+                "score": c.get("score", 0),
+                "text": c.get("text", ""),
+            })
+    return result
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ReAct reasoner — multi-step QA")
+    parser.add_argument("--persona", required=True, help="Nome da persona")
+    parser.add_argument("--question", required=True, help="Pergunta do usuário")
+    parser.add_argument("--top-k", type=int, default=None, help="Chunks por busca")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+    result = reason(
+        persona=args.persona,
+        question=args.question,
+        cfg=cfg,
+        top_k=args.top_k,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -110,13 +110,13 @@ def extract_query_from_url(url: str) -> str | None:
 
 
 def ddg_search(query: str, max_results: int) -> list[dict[str, str]]:
-    """Retorna lista de {title, url, snippet} via duckduckgo-search."""
+    """Retorna lista de {title, url, snippet} via pacote ddgs (DuckDuckGo)."""
     try:
-        from duckduckgo_search import DDGS
+        from ddgs import DDGS
     except ImportError:
         emit_error(
-            "Biblioteca 'duckduckgo-search' não instalada. "
-            "Execute: pip install duckduckgo-search"
+            "Biblioteca 'ddgs' não instalada. "
+            "Execute: pip install ddgs"
         )
 
     results = []

@@ -406,6 +406,92 @@ def resolve_links_on_page(page: Any, link_texts: list[str], base_url: str) -> li
 
 
 # ---------------------------------------------------------------------------
+# Cookie banner dismissal
+# ---------------------------------------------------------------------------
+
+# Texto dos botões de aceitar/rejeitar cookies — ordem: rejeitar primeiro (menos intrusivo)
+_COOKIE_BUTTON_TEXTS: list[str] = [
+    # Rejeitar (preferido — coleta menos dados)
+    "Rejeitar cookies", "Rejeitar tudo", "Rejeitar todos", "Recusar cookies",
+    "Recusar tudo", "Reject all", "Reject cookies", "Decline all", "Decline",
+    # Aceitar (fallback — garante que o banner suma)
+    "Aceitar cookies", "Aceitar tudo", "Aceitar todos", "Aceitar",
+    "Accept all", "Accept cookies", "Allow all", "I accept", "Got it", "OK",
+    # Gov.br específico
+    "Aceitar cookies", "Gerenciar cookies",
+]
+
+# Seletores CSS comuns de banners de cookie e seus botões
+_COOKIE_SELECTORS: list[str] = [
+    # Botões genéricos dentro de banners conhecidos
+    "[class*='cookie'] button", "[id*='cookie'] button",
+    "[class*='consent'] button", "[id*='consent'] button",
+    "[class*='gdpr'] button", "[id*='gdpr'] button",
+    "[class*='lgpd'] button", "[id*='lgpd'] button",
+    "[class*='privacy'] button", "[id*='privacy'] button",
+    # OneTrust / CookieYes / Quantcast (os mais comuns no Brasil)
+    "#onetrust-accept-btn-handler",
+    "#onetrust-reject-all-handler",
+    ".ot-sdk-btn",
+    "#CybotCookiebotDialogBodyButtonDecline",
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinDeclineAll",
+    "#CybotCookiebotDialogBodyButtonAccept",
+    ".cc-btn.cc-dismiss",
+    ".cc-btn.cc-deny",
+    "#cookieChoiceInfo button",
+    ".cookie-compliance__agree",
+    ".cookie-consent__button",
+    # Gov.br
+    "[data-testid='cookie-reject']",
+    "[data-testid='cookie-accept']",
+]
+
+
+def dismiss_cookie_banner(page: Any) -> None:
+    """Tenta fechar banners de cookie antes de capturar DOM ou screenshots.
+
+    Estratégia:
+      1. Tenta clicar em seletores CSS específicos de frameworks populares.
+      2. Tenta clicar em botões visíveis pelo texto (português + inglês).
+      3. Se qualquer clique for bem-sucedido, aguarda 800ms para o banner sumir.
+    Todos os erros são ignorados — se nenhum banner existir, segue normalmente.
+    """
+    clicked = False
+
+    # 1) Seletores CSS diretos
+    for sel in _COOKIE_SELECTORS:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=500):
+                loc.click(timeout=1000)
+                log(f"  Cookie banner fechado via seletor: {sel}")
+                clicked = True
+                break
+        except Exception:
+            continue
+
+    # 2) Busca por texto do botão
+    if not clicked:
+        for text in _COOKIE_BUTTON_TEXTS:
+            try:
+                # Playwright: busca case-insensitive por texto exato ou parcial
+                loc = page.get_by_role("button", name=text, exact=False).first
+                if loc.is_visible(timeout=500):
+                    loc.click(timeout=1000)
+                    log(f"  Cookie banner fechado via texto: {text!r}")
+                    clicked = True
+                    break
+            except Exception:
+                continue
+
+    if clicked:
+        try:
+            page.wait_for_timeout(800)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Page crawler
 # ---------------------------------------------------------------------------
 
@@ -449,6 +535,9 @@ def crawl_page(
         page.wait_for_timeout(1500)
     except Exception:
         pass
+
+    # Fechar banner de cookies antes de capturar DOM ou screenshots
+    dismiss_cookie_banner(page)
 
     sections: list[str] = []
     all_relevant_texts: list[str] = []
