@@ -296,7 +296,7 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         itp = run_tool(
             str(TOOLS_DIR / "interpreter.py"),
             "--file", md_file,
-            timeout=300,
+            timeout=600,
         )
         if is_error(itp):
             st.warning(f"⚠️ Interpretação falhou (item {idx}): {itp.get('error', '?')} — indexando só o original")
@@ -304,7 +304,7 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", md_file, "--collection", persona,
-            timeout=120,
+            timeout=240,
         )
         if is_error(ing):
             st.warning(f"⚠️ Indexação falhou (item {idx}): {ing['error']}")
@@ -356,11 +356,12 @@ def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
             st.error(fmt["error"])
             return
 
+
         status.update(label="� Interpretando conteúdo...")
         itp = run_tool(
             str(TOOLS_DIR / "interpreter.py"),
             "--file", fmt.get("file", ""),
-            timeout=300,
+            timeout=600,
         )
         if is_error(itp):
             st.warning(f"⚠️ Interpretação falhou: {itp.get('error', '?')} — indexando só o original")
@@ -369,7 +370,7 @@ def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", fmt.get("file", ""), "--collection", persona,
-            timeout=120,
+            timeout=240,
         )
         if is_error(ing):
             status.update(label="❌ Falha na indexação.", state="error")
