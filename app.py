@@ -291,6 +291,16 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         md_file = fmt.get("file", "")
         if not md_file:
             continue
+
+        pipeline_status.update(label=f"🧠 Interpretando conteúdo (item {idx})...")
+        itp = run_tool(
+            str(TOOLS_DIR / "interpreter.py"),
+            "--file", md_file,
+            timeout=300,
+        )
+        if is_error(itp):
+            st.warning(f"⚠️ Interpretação falhou (item {idx}): {itp.get('error', '?')} — indexando só o original")
+
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", md_file, "--collection", persona,
@@ -346,7 +356,16 @@ def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
             st.error(fmt["error"])
             return
 
-        status.update(label="🧩 Indexando...")
+        status.update(label="� Interpretando conteúdo...")
+        itp = run_tool(
+            str(TOOLS_DIR / "interpreter.py"),
+            "--file", fmt.get("file", ""),
+            timeout=300,
+        )
+        if is_error(itp):
+            st.warning(f"⚠️ Interpretação falhou: {itp.get('error', '?')} — indexando só o original")
+
+        status.update(label="�🧩 Indexando...")
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", fmt.get("file", ""), "--collection", persona,

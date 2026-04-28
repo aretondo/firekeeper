@@ -22,6 +22,7 @@ DEFAULT_ITEM_TASKS = {
     "download": "pending",
     "transcribe": "pending",
     "format": "pending",
+    "interpret": "pending",
     "chunk": "pending",
     "embed": "pending",
 }
