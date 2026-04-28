@@ -73,7 +73,7 @@ def log_stderr(message: str) -> None:
 
 def load_config() -> dict[str, Any]:
     root = Path(__file__).resolve().parent.parent
-    load_dotenv(root / ".env")
+    load_dotenv(root / ".env", override=True)
     return {
         "root": root,
         "data_dir": root / os.getenv("DATA_DIR", "data"),

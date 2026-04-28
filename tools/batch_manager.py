@@ -16,7 +16,7 @@ import os
 
 
 # Carregar .env
-load_dotenv()
+load_dotenv(override=True)
 
 DEFAULT_ITEM_TASKS = {
     "download": "pending",

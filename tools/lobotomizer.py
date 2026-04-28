@@ -50,7 +50,7 @@ def log_stderr(message: str) -> None:
 # ---------------------------------------------------------------------------
 
 def load_config() -> dict[str, Any]:
-    load_dotenv(ROOT / ".env")
+    load_dotenv(ROOT / ".env", override=True)
     return {
         "chromadb_path": ROOT / os.getenv("CHROMADB_PATH", "data/index"),
         "markdown_dir": ROOT / os.getenv("MARKDOWN_DIR", "data/markdown"),

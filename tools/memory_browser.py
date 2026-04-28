@@ -104,7 +104,7 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
-    load_dotenv(root / ".env")
+    load_dotenv(root / ".env", override=True)
 
     persona = args.persona.strip()
     query = args.query.strip()

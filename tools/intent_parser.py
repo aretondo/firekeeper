@@ -172,7 +172,7 @@ def log_stderr(message: str) -> None:
 
 
 def load_config(root: Path) -> AppConfig:
-    load_dotenv(root / ".env")
+    load_dotenv(root / ".env", override=True)
     return AppConfig(
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
         ollama_model=os.getenv("OLLAMA_MODEL", "llama3.1:8b"),

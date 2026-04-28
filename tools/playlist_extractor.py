@@ -59,7 +59,7 @@ class PlaylistExtractorConfig(AppConfig):
     """Extensão de AppConfig para playlist_extractor"""
     def __init__(self):
         super().__init__()
-        load_dotenv()
+        load_dotenv(override=True)
 
 
 def emit(data: Dict) -> None:

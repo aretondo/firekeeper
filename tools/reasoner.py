@@ -45,7 +45,7 @@ MAX_CONTEXT_CHARS = 6000  # trunca contexto acumulado se ficar muito grande
 
 def load_config() -> dict[str, Any]:
     root = Path(__file__).resolve().parent.parent
-    load_dotenv(root / ".env")
+    load_dotenv(root / ".env", override=True)
     return {
         "root": root,
         "personas_dir": root / os.getenv("PERSONAS_DIR", "personas"),

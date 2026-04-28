@@ -68,7 +68,7 @@ class DownloaderConfig(AppConfig):
     """Extensão de AppConfig com settings específicos de downloader"""
     def __init__(self):
         super().__init__()
-        load_dotenv()
+        load_dotenv(override=True)
         self.raw_data_dir = self.data_dir / "raw"
 
 

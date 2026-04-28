@@ -54,7 +54,7 @@ def log_stderr(message: str) -> None:
 
 def load_config() -> dict[str, Any]:
     root = Path(__file__).resolve().parent.parent
-    load_dotenv(root / ".env")
+    load_dotenv(root / ".env", override=True)
     return {
         "root": root,
         "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),

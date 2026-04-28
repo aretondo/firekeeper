@@ -47,7 +47,7 @@ def emit_error(message: str, exit_code: int = 1) -> None:
 
 
 def load_config(root: Path) -> AppConfig:
-    load_dotenv(root / ".env")
+    load_dotenv(root / ".env", override=True)
 
     data_dir = root / os.getenv("DATA_DIR", "data")
     personas_dir = root / os.getenv("PERSONAS_DIR", "personas")
