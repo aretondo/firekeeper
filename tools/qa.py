@@ -72,9 +72,15 @@ def load_config() -> dict[str, Any]:
         # searcher config (reused)
         "chromadb_path": root / os.getenv("CHROMADB_PATH", "data/index"),
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
-        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest"),
+        "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "qwen3-embedding:latest"),
         # QA defaults
         "qa_top_k": int(os.getenv("QA_TOP_K", "5")),
+        # Campos obrigatórios para searcher.search() — sem esses cai no fallback hardcoded
+        "distance_threshold": float(os.getenv("SEARCH_DISTANCE_THRESHOLD", "1.2")),
+        "embed_query_instruction": os.getenv(
+            "EMBED_QUERY_INSTRUCTION",
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
+        ),
     }
 
 

@@ -165,7 +165,7 @@ def search(query: str, collection_name: str, top_k: int, cfg: dict[str, Any]) ->
     metadatas = results.get("metadatas", [[]])[0]
     distances = results.get("distances", [[]])[0]
 
-    threshold = cfg.get("distance_threshold", 0.55)
+    threshold = cfg.get("distance_threshold", 1.2)
     formatted: list[dict[str, Any]] = []
     for chunk_id, text, meta, distance in zip(ids, documents, metadatas, distances):
         # ChromaDB returns L2 distance; convert to a 0-1 similarity score

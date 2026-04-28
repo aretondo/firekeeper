@@ -56,6 +56,12 @@ def load_config() -> dict[str, Any]:
         "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "qwen3-embedding:latest"),
         "qa_top_k": int(os.getenv("QA_TOP_K", "5")),
         "qa_top_k_detailed": int(os.getenv("QA_TOP_K_DETAILED", "12")),
+        # Campos obrigatórios para searcher.search() — sem esses cai no fallback hardcoded
+        "distance_threshold": float(os.getenv("SEARCH_DISTANCE_THRESHOLD", "1.2")),
+        "embed_query_instruction": os.getenv(
+            "EMBED_QUERY_INSTRUCTION",
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
+        ),
     }
 
 
