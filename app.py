@@ -219,15 +219,30 @@ def load_batch_preview(batch_id: str, persona: str, max_chars: int = 500) -> str
     raw_dir = DATA_DIR / "raw" / persona / batch_id
     if not raw_dir.exists():
         return "(sem preview disponível)"
+    # Busca em raw_dir e nos subdirs item_XX (web_searcher salva em subdirs)
+    candidates_to_check = list(raw_dir.glob("*.txt")) + list(raw_dir.glob("**/*.txt"))
     for pattern in ["*_dom.txt", "*_raw.txt", "*_ocr.txt"]:
-        for candidate in sorted(raw_dir.glob(pattern)):
+        for candidate in sorted(raw_dir.rglob(pattern)):
             try:
                 text = candidate.read_text(encoding="utf-8", errors="ignore").strip()
-                if text:
+                if text and len(text) > 30:
                     return text[:max_chars] + ("…" if len(text) > max_chars else "")
             except Exception:
                 continue
     return "(sem preview disponível)"
+
+
+def collect_batch_screenshots(batch_id: str, persona: str, max_images: int = 6) -> list[str]:
+    """Retorna lista de caminhos absolutos de screenshots do batch."""
+    raw_dir = DATA_DIR / "raw" / persona / batch_id
+    if not raw_dir.exists():
+        return []
+    exts = {".png", ".jpg", ".jpeg", ".webp"}
+    imgs = sorted(
+        [str(p) for p in raw_dir.rglob("*") if p.suffix.lower() in exts],
+        key=lambda p: p,
+    )
+    return imgs[:max_images]
 
 
 def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
@@ -718,6 +733,16 @@ if st.session_state.pending_action:
                 f"```\n{preview[:400]}\n```\n\n"
                 f"**Deseja guardar isso na memória?**"
             )
+            # Exibe screenshots capturadas (web_search / site_analyzer)
+            _batch_id = pending.get("batch_id", "")
+            if _batch_id:
+                _shots = collect_batch_screenshots(_batch_id, persona_p)
+                if _shots:
+                    st.caption(f"📷 {len(_shots)} screenshot(s) capturada(s):")
+                    _cols = st.columns(min(len(_shots), 3))
+                    for _i, _img_path in enumerate(_shots):
+                        with _cols[_i % 3]:
+                            st.image(_img_path, use_column_width=True)
             c1, c2, _ = st.columns([1, 1, 5])
             with c1:
                 if st.button(

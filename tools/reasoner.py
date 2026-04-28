@@ -141,9 +141,16 @@ Instruções:
 - Quando tiver contexto suficiente, formule a resposta final.
 - Responda APENAS com JSON válido, sem markdown, sem texto fora do JSON.
 
+REGRAS CRÍTICAS PARA BUSCAS:
+- Use queries CURTAS e DIRETAS (2-5 palavras no máximo)
+- Use APENAS termos que vieram da PERGUNTA DO USUÁRIO — nunca adicione contexto da persona
+- Se a pergunta é sobre "Ana Estela Haddad", a query deve ser "Ana Estela Haddad" — não adicione "PROADI-SUS" nem qualquer outro contexto
+- Varie as queries a cada iteração: explore aspectos diferentes (nome, cargo, área de atuação, etc.)
+- NUNCA repita exatamente a mesma query duas vezes
+
 Formatos aceitos:
   Para buscar mais contexto:
-    {"action": "search", "query": "termos de busca relevantes", "reasoning": "por que preciso disso"}
+    {"action": "search", "query": "termos diretos da pergunta", "reasoning": "por que preciso disso"}
   Para responder:
     {"action": "answer", "text": "resposta completa e bem fundamentada"}
 
@@ -152,6 +159,7 @@ o que você sabe + indique o que não foi encontrado na memória."""
 
 
 _REACT_USER_TEMPLATE = """\
+Contexto da persona (use APENAS para formular a resposta final, NÃO para criar queries de busca):
 {persona_prompt}
 
 ---
@@ -162,6 +170,7 @@ Contexto acumulado das buscas anteriores:
 {context_block}
 
 Com base no contexto acima, decida: precisa buscar mais informações ou já pode responder?
+LEMBRE-SE: queries de busca devem usar APENAS termos da pergunta do usuário.
 Responda SOMENTE com JSON (sem nenhum outro texto)."""
 
 

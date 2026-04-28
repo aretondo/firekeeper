@@ -72,6 +72,16 @@ LOBOTOMIZE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Detecta pedidos de buscar SOMENTE na memória (bloqueia search_web)
+MEMORY_ONLY_KEYWORDS = re.compile(
+    r"\b(apenas|somente|só|exclusivamente)\b.{0,30}\b(memória|mem[oó]ria|mem)\b"
+    r"|\bna\s+(sua\s+)?mem[oó]ria\b"
+    r"|\b(não\s+)?(?:procure|pesquise|busque|vá|acesse)\b.{0,30}\b(internet|web|online)\b"
+    r"|\bsem\s+(ir\s+(?:para|na)\s+)?(internet|web|online)\b"
+    r"|\boffline\b",
+    re.IGNORECASE,
+)
+
 # Detecta nível de profundidade para buscas na web
 DEPTH_KEYWORDS_WEB = re.compile(
     r"\b(superficial|r[aá]pid[ao]?|sem crawl|sem playwright|detalhad[ao]|profund[ao]|aprofundad[ao]|complet[ao]|m[eé]di[ao]|normal)\b",
@@ -135,6 +145,7 @@ Regras:
 - Para create_persona: "name" deve ser lowercase, sem acentos, sem espaços (use _ ou -). Extraia a descrição/função da persona diretamente da mensagem do usuário.
 - Para search_web: "query" deve ser os termos de busca limpos (sem "na internet", "na web", etc.). Ex: "pesquisa sobre Ana Estela Haddad na web para o Romano" → query="Ana Estela Haddad". "depth" deve ser "superficial" (só resultados DDG, rápido), "normal" (padrão, visita páginas) ou "detalhada" (iterativa, sugere novas buscas).
 - Para ask: "detail_level" deve ser "detailed" quando o usuário pede mais detalhes/exemplos/completo, caso contrário "normal".
+- Se o usuário pedir para buscar SOMENTE na memória, sem ir à internet, ou usar frases como "na sua memória", "apenas na memória", "não procure na internet" → use "ask" mesmo que contenha palavras de busca.
 - persona (em teach/ask/list/search_web) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
 - Se a ação for "teach" mas não houver URL na mensagem, verifique se é search_web antes de retornar unknown.
 - Retorne APENAS o JSON. Nenhum outro texto."""
@@ -210,8 +221,11 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         slug = re.sub(r"[^a-z0-9_-]", "_", raw_name.lower().strip()) if raw_name else ""
         return {"action": "create_persona", "name": slug, "description": message.strip(), "source": "heuristic"}
 
+    # Memória-only: bloqueia search_web quando o usuário pede explicitamente só a memória
+    _memory_only = MEMORY_ONLY_KEYWORDS.search(message)
+
     # Search web (sem URL na mensagem, mas com palavras de busca na internet)
-    if SEARCH_WEB_KEYWORDS.search(message) and not url_match:
+    if SEARCH_WEB_KEYWORDS.search(message) and not url_match and not _memory_only:
         _STRIP = re.compile(
             r"\b(pesquisa[rr]?|busca[rr]?|procura[rr]?|googl[ae]r?|search"
             r"|na internet|na web|online|na net|no google|no bing|no duckduckgo"
@@ -247,7 +261,7 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
     if LIST_KEYWORDS.search(message):
         return {"action": "list", "persona": persona, "source": "heuristic"}
 
-    if ASK_KEYWORDS.search(message):
+    if ASK_KEYWORDS.search(message) or _memory_only:
         detail = "detailed" if DETAIL_KEYWORDS.search(message) else "normal"
         return {"action": "ask", "persona": persona, "question": message.strip(), "detail_level": detail, "source": "heuristic"}
 
@@ -262,6 +276,18 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
 def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]:
     """Ensure required fields exist for each action after LLM response."""
     action = result.get("action", "unknown")
+
+    # Override: se o LLM retornou search_web mas o usuário pediu só memória → ask
+    if action == "search_web" and MEMORY_ONLY_KEYWORDS.search(message):
+        query = result.get("query") or message.strip()
+        detail = "detailed" if DETAIL_KEYWORDS.search(message) else "normal"
+        return {
+            "action": "ask",
+            "persona": result.get("persona", ""),
+            "question": query,
+            "detail_level": detail,
+            "source": "llm_override_memory_only",
+        }
 
     if action in {"confirm", "reject"}:
         return {"action": action, "source": "llm"}

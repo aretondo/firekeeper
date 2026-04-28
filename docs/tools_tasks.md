@@ -1210,6 +1210,57 @@ Usuário: "apaga a memória do Romano" / "esquece o que você guardou sobre X"
 
 ---
 
+## FASE 22 — Correções de Retrieval e UX ✅ Concluída
+
+### 22.1 — Threshold e embedding corrigidos para qwen3-embedding
+
+**Problema:** Após migrar de `nomic-embed-text` (768 dim) para `qwen3-embedding` (4096 dim), o threshold `SEARCH_DISTANCE_THRESHOLD=0.55` rejeitava todos os resultados (distâncias L2 típicas: 0.7–1.5 para bons matches).
+
+**Correções:**
+- [x] `SEARCH_DISTANCE_THRESHOLD=1.2` no `.env` (era 0.55)
+- [x] `EMBED_QUERY_INSTRUCTION` adicionado ao `.env` — prefixo assimétrico obrigatório para queries com qwen3-embedding:
+  ```
+  Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: 
+  ```
+- [x] `tools/searcher.py` — `embed_query()` aplica o prefixo e loga `embedding dim=N`
+- [x] `tools/searcher.py` — threshold padrão atualizado para 1.2; chunks descartados são logados
+
+### 22.2 — Reasoner: queries não contaminadas pela persona
+
+**Problema:** `_REACT_USER_TEMPLATE` incluía `{persona_prompt}` sem orientação → LLM acrescentava contexto da persona às queries (ex: "Ana Estela Haddad PROADI-SUS Banco de Imagens").
+
+**Correções:**
+- [x] `_REACT_SYSTEM` ganhou seção **REGRAS CRÍTICAS PARA BUSCAS**: queries curtas (2–5 palavras), usar apenas termos da pergunta, não repetir query igual
+- [x] `_REACT_USER_TEMPLATE` move `{persona_prompt}` para seção explícita "use APENAS para formular a resposta final, NÃO para criar queries"
+
+### 22.3 — Preview do card de confirmação em subdirs
+
+**Problema:** `web_searcher.py` salva arquivos em `data/raw/{persona}/{batch_id}/item_NN/*.txt`, mas `load_batch_preview()` buscava apenas em `raw_dir/*.txt` (sem recursão).
+
+**Correção:**
+- [x] `app.py` — `load_batch_preview()` usa `raw_dir.rglob(pattern)` para buscar em todos os subdirs
+- [x] Filtro `len(text) > 30` para ignorar arquivos vazios/curtos
+
+### 22.4 — Screenshots no card de confirmação
+
+**Problema:** Screenshots capturadas pelo Playwright (`*.png`) ficavam invisíveis no card de confirmação.
+
+**Correção:**
+- [x] `app.py` — nova função `collect_batch_screenshots(batch_id, persona, max_images=6)` com `rglob("*.png")`
+- [x] Card de confirmação (ramo não-lobotomize) exibe thumbnails em colunas (até 3 por linha) quando há screenshots
+
+### 22.5 — "pesquise na memória" não deve rotear para search_web
+
+**Problema:** Frases como "pesquise na memória" ou "busque apenas na memória" às vezes acionavam `search_web` pelo LLM.
+
+**Correções:**
+- [x] `tools/intent_parser.py` — `MEMORY_ONLY_KEYWORDS` regex detecta: "apenas na memória", "somente na memória", "na sua memória", "não procure na internet", "sem internet", "offline", etc.
+- [x] Heurística verifica `MEMORY_ONLY_KEYWORDS` antes de `SEARCH_WEB_KEYWORDS` → força `ask`
+- [x] `_validate_llm_result()` — override pós-LLM: se action=`search_web` mas `MEMORY_ONLY_KEYWORDS` presente → converte para `ask`
+- [x] SYSTEM_PROMPT atualizado com regra explícita para esse caso
+
+---
+
 ## BUGS CONHECIDOS / PENDENTES
 
 ### BUG-01 — `charmap` codec ao consultar persona (Windows)

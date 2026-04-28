@@ -61,7 +61,12 @@ def load_config() -> dict[str, Any]:
         "embedding_backend": os.getenv("EMBEDDING_BACKEND", "ollama"),
         "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
         "ollama_embed_model": os.getenv("OLLAMA_EMBED_MODEL", "qwen3-embedding:latest"),
-        "distance_threshold": float(os.getenv("SEARCH_DISTANCE_THRESHOLD", "0.55")),
+        "distance_threshold": float(os.getenv("SEARCH_DISTANCE_THRESHOLD", "1.2")),
+        # qwen3-embedding precisa de instruction prefix nas queries para retrieval assímetrico
+        "embed_query_instruction": os.getenv(
+            "EMBED_QUERY_INSTRUCTION",
+            "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
+        ),
     }
 
 
@@ -88,8 +93,14 @@ def embed_query(query: str, cfg: dict[str, Any]) -> list[float]:
     backend = cfg["embedding_backend"]
     if backend == "ollama":
         try:
-            log_stderr(f"embedding query com ollama ({cfg['ollama_embed_model']})")
-            return _ollama_embed(query, cfg["ollama_embed_model"])
+            model = cfg["ollama_embed_model"]
+            # qwen3-embedding usa retrieval assímetrico: query precisa de instruction prefix
+            instruction = cfg.get("embed_query_instruction", "")
+            prompt = instruction + query if instruction else query
+            log_stderr(f"embedding query com ollama ({model}) [{len(query)} chars]")
+            vec = _ollama_embed(prompt, model)
+            log_stderr(f"embedding dim={len(vec)}")
+            return vec
         except Exception as exc:
             emit_error(
                 f"Ollama indisponível para embeddings: {exc}. "
