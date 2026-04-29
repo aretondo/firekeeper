@@ -60,9 +60,10 @@ def _save_batch_file(batch_file: Path, batch_data: Dict) -> None:
         "items": batch_data.get("items", []),
     }
     
-    # Gerar YAML frontmatter
+    # Gerar YAML frontmatter (SafeDumper evita serializar objetos Python)
     frontmatter_yaml = yaml.dump(
         frontmatter_dict,
+        Dumper=yaml.SafeDumper,
         default_flow_style=False,
         allow_unicode=True,
         sort_keys=False

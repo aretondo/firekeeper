@@ -269,7 +269,7 @@ def _update_batch_task(batch_id: str, item_index: int, persona: str) -> None:
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from batch_manager import AppConfig as BMConfig, update_item_task_status
-        update_item_task_status(batch_id, persona, item_index, "interpret", "done", BMConfig())
+        update_item_task_status(batch_id, persona, item_index, "interpret", "done", cfg=BMConfig())
     except Exception:
         pass  # Não crítico
 

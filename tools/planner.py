@@ -160,8 +160,18 @@ e o que ainda precisa ser executado. Raciocine e retorne o JSON da pipeline.
 
 def _call_llm(messages: list[dict[str, str]], cfg: dict[str, Any]) -> str:
     import urllib.request
+    # Resolve model/url/timeout: prefer cfg keys (from planner.load_config),
+    # then fall back to env vars so the function works even when called with
+    # executor's lean cfg dict (which lacks these keys).
+    model = (
+        cfg.get("ollama_model")
+        or os.getenv("OLLAMA_PLANNER_MODEL")
+        or os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+    )
+    base_url = cfg.get("ollama_base_url") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    timeout = cfg.get("planner_timeout") or int(os.getenv("PLANNER_TIMEOUT", "120"))
     payload = {
-        "model": cfg["ollama_model"],
+        "model": model,
         "messages": messages,
         "stream": False,
         "options": {
@@ -171,13 +181,13 @@ def _call_llm(messages: list[dict[str, str]], cfg: dict[str, Any]) -> str:
     }
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
-        f"{cfg['ollama_base_url']}/api/chat",
+        f"{base_url}/api/chat",
         data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     import socket
-    socket.setdefaulttimeout(cfg["planner_timeout"])
+    socket.setdefaulttimeout(timeout)
     try:
         with urllib.request.urlopen(req) as resp:
             result = json.loads(resp.read().decode())
