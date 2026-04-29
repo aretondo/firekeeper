@@ -49,7 +49,7 @@ TOOL_META = {
     "sandbox": False,
 }
 
-VALID_STATES = {"planning", "running", "standby", "resuming", "done", "error"}
+VALID_STATES = {"planning", "running", "standby", "resuming", "done", "error", "cancelled"}
 
 
 def _root() -> Path:

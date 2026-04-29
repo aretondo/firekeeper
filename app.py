@@ -102,6 +102,7 @@ if not st.session_state.open_plans and st.session_state.active_persona:
         _loaded_active = {
             p["plan_id"]: p for p in _loaded
             if p.get("state") in _active_states
+            and len(p.get("steps", [])) > 0  # ignora planos sem steps (quebrados)
         }
         if _loaded_active:
             st.session_state.open_plans = _loaded_active
@@ -966,7 +967,9 @@ with st.sidebar:
                 from plan_store import list_plans as _lp
                 _active_states = {"planning", "running", "standby", "resuming"}
                 _plist = _lp(selected_persona)
-                _pactive = {p["plan_id"]: p for p in _plist if p.get("state") in _active_states}
+                _pactive = {p["plan_id"]: p for p in _plist
+                            if p.get("state") in _active_states
+                            and len(p.get("steps", [])) > 0}
                 st.session_state.open_plans = _pactive
                 if _pactive:
                     st.session_state.active_plan_id = list(_pactive.keys())[-1]
@@ -1196,19 +1199,25 @@ with col_chat:
     if _active_pid and _active_pid in st.session_state.get("open_plans", {}):
         _plan_state = st.session_state.open_plans[_active_pid].get("state", "")
         if _plan_state == "standby":
-            _is_standby = True
             _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
-            st.warning(f"⏸ **Plano aguardando:** {_reason or 'informações necessárias'}")
-            st.caption("Envie os arquivos mp3/pdf pela caixa abaixo **ou** responda no chat.")
-            _standby_files = st.file_uploader(
-                "📎 Arquivos para retomar o plano",
-                accept_multiple_files=True,
-                key="standby_uploader",
-                label_visibility="visible",
-            )
-            if _standby_files:
-                st.session_state.standby_uploads = [f for f in _standby_files]
-                st.success(f"✅ {len(_standby_files)} arquivo(s) prontos. Envie uma mensagem no chat para continuar.")
+            _is_error_standby = _reason.startswith("Erro no step") or _reason.startswith("Muitos erros")
+            if _is_error_standby:
+                # Plano parou por erro de execução — não é espera de arquivo
+                st.error(f"❌ **Plano com erro:** {_reason}")
+                st.caption("Use o botão 🗑 para apagar este plano e iniciar um novo.")
+            else:
+                _is_standby = True
+                st.warning(f"⏸ **Plano aguardando:** {_reason or 'informações necessárias'}")
+                st.caption("Envie os arquivos mp3/pdf pela caixa abaixo **ou** responda no chat.")
+                _standby_files = st.file_uploader(
+                    "📎 Arquivos para retomar o plano",
+                    accept_multiple_files=True,
+                    key="standby_uploader",
+                    label_visibility="visible",
+                )
+                if _standby_files:
+                    st.session_state.standby_uploads = [f for f in _standby_files]
+                    st.success(f"✅ {len(_standby_files)} arquivo(s) prontos. Envie uma mensagem no chat para continuar.")
 
 # ---------------------------------------------------------------------------
 # Área de chat principal
