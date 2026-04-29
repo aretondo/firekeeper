@@ -177,6 +177,9 @@ Retorne SOMENTE um JSON valido neste formato:
 - Se puder comecar imediatamente: state="running", clarifications_needed=[]
 - Use tool="coder" SOMENTE se a tool necessaria realmente nao existir no catalogo
 - Seja especifico nos cli_args usando os campos disponiveis no context
+- Arquivos locais enviados pelo usuario ficam em: data/uploads/<persona>/<nome_do_arquivo>
+- Se o caminho real do arquivo for conhecido no context, use-o em cli_args (nao use <placeholders>)
+- Se o caminho nao for conhecido ainda, use state="standby" para aguardar o usuario enviar o arquivo
 """
 
 
@@ -352,16 +355,24 @@ def resume_plan(
     # Injeta steps de ingestao para cada fonte
     ingest_steps: list[dict[str, Any]] = []
     step_offset = 0
+    _TOOL_LABELS: dict[str, str] = {
+        "uploader": "Upload", "downloader": "Download",
+        "transcriber": "Transcrever", "formatter": "Formatar",
+        "interpreter": "Interpretar", "ingestor": "Indexar",
+        "source_classifier": "Classificar",
+    }
+
     for src in sources:
         src_type = src.get("type", "")
         pipeline_hint = src.get("pipeline_hint", [])
         source_path = src.get("source", "")
+        _fname = Path(source_path).name if source_path else "?"
         for tool_name in pipeline_hint:
             if tool_name.startswith("__"):
                 continue  # placeholder de reclassificacao
             ingest_steps.append({
                 "step": step_offset,
-                "title": f"Ingerir {src_type}: {Path(source_path).name if source_path else '?'}",
+                "title": f"{_TOOL_LABELS.get(tool_name, tool_name)}: {_fname}",
                 "tool": tool_name,
                 "description": f"Processar fonte {src_type}",
                 "cli_args": _tool_cli_args(tool_name, source_path, persona),
@@ -384,9 +395,22 @@ def resume_plan(
             "status": "pending",
         })
 
-    # Remunera steps existentes
+    # Remunera steps existentes; descarta steps pendentes com placeholders
+    # (ex: file=<arquivo_local>) pois serao substituidos pelos ingest_steps injetados
+    import re as _re
+    def _step_has_placeholder(s: dict) -> bool:
+        return any(
+            isinstance(v, str) and bool(_re.search(r"<[^>]+>", v))
+            for v in s.get("cli_args", {}).values()
+        )
     existing_steps = plan.get("steps", [])
-    remaining = [s for s in existing_steps if s.get("status") != "done"]
+    remaining = [
+        s for s in existing_steps
+        if s.get("status") != "done" and not _step_has_placeholder(s)
+    ]
+    if len(remaining) < len([s for s in existing_steps if s.get("status") != "done"]):
+        dropped = len([s for s in existing_steps if s.get("status") != "done"]) - len(remaining)
+        log(f"  descartados {dropped} step(s) com placeholders nao resolvidos")
     for i, s in enumerate(remaining):
         s["step"] = step_offset + i
 
