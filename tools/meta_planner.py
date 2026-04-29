@@ -395,22 +395,28 @@ def resume_plan(
             "status": "pending",
         })
 
-    # Remunera steps existentes; descarta steps pendentes com placeholders
-    # (ex: file=<arquivo_local>) pois serao substituidos pelos ingest_steps injetados
+    # Tools que compõem o pipeline de ingestão — sempre substituídas pelos ingest_steps
+    _PIPELINE_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor", "context_note"}
+
+    # Remove steps pendentes que fazem parte do pipeline de ingestão (são substituídos
+    # pelos ingest_steps recém-injetados) e steps com placeholders não resolvidos
     import re as _re
-    def _step_has_placeholder(s: dict) -> bool:
+    def _step_is_stale(s: dict) -> bool:
+        if s.get("tool") in _PIPELINE_TOOLS:
+            return True
         return any(
-            isinstance(v, str) and bool(_re.search(r"<[^>]+>", v))
+            isinstance(v, str) and bool(_re.search(r"[<{][^>}]+[>}]", v))
             for v in s.get("cli_args", {}).values()
         )
     existing_steps = plan.get("steps", [])
     remaining = [
         s for s in existing_steps
-        if s.get("status") != "done" and not _step_has_placeholder(s)
+        if s.get("status") == "done" or not _step_is_stale(s)
     ]
-    if len(remaining) < len([s for s in existing_steps if s.get("status") != "done"]):
-        dropped = len([s for s in existing_steps if s.get("status") != "done"]) - len(remaining)
-        log(f"  descartados {dropped} step(s) com placeholders nao resolvidos")
+    remaining = [s for s in remaining if s.get("status") != "done"]  # só pending
+    dropped = len([s for s in existing_steps if s.get("status") != "done"]) - len(remaining)
+    if dropped:
+        log(f"  descartados {dropped} step(s) de pipeline (substituidos pelos ingest_steps injetados)")
     for i, s in enumerate(remaining):
         s["step"] = step_offset + i
 

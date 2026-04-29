@@ -458,6 +458,20 @@ def execute_meta_plan(
         if progress_cb:
             progress_cb(progress_msg)
 
+        # context_note é um step interno (não há tool .py) — apenas registra no contexto e avança
+        if tool_name == "context_note":
+            text = cli_args.get("text", "")
+            if text:
+                context.setdefault("notes", [])
+                context["notes"].append(text)
+            log(f"  context_note: {text[:80]}")
+            update_plan_state(plan_id, persona, "running",
+                              step_index=step_idx, step_status="done")
+            steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "done"})
+            steps_completed += 1
+            i += 1
+            continue
+
         if dry_run:
             result: dict[str, Any] = {"status": "dry_run", "tool": tool_name}
         else:
