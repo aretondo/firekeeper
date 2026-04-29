@@ -58,7 +58,7 @@ TOOL_META = {
 }
 
 MAX_TOKENS_PLAN = 2048
-MAX_TOKENS_REFLECT = 512
+MAX_TOKENS_REFLECT = 1024
 
 
 def log(msg: str) -> None:
@@ -206,6 +206,8 @@ REGRAS CRITICAS:
 3. NAO invente ferramentas como debugger, dev_env_checker, dependency_installer — elas NAO existem.
 4. Injete novos steps SOMENTE com tools reais: uploader, transcriber, formatter, interpreter, ingestor, downloader, source_classifier.
 5. Erros em steps anteriores NAO devem ser corrigidos injetando mais steps — use ask para informar o usuario.
+6. Se os steps restantes ja cobrem o pipeline necessario (ex: transcriber, formatter, interpreter, ingestor ja existem), retorne continue. NAO injete steps redundantes.
+7. Prefira sempre continue. Injete SOMENTE se realmente falta um step critico que nao existe nos steps restantes.
 """
 
 
@@ -312,8 +314,25 @@ def reflect(
         ], cfg, MAX_TOKENS_REFLECT)
         parsed = _extract_json(raw)
         if not parsed:
-            log(f"JSON invalido do LLM (reflect). Raw response:\n{raw[:1000]}")
-            raise ValueError("JSON invalido")
+            # Tenta recuperar action/reasoning de JSON truncado
+            import re as _re
+            _action_m = _re.search(r'"action"\s*:\s*"(\w+)"', raw)
+            _reason_m = _re.search(r'"reasoning"\s*:\s*"([^"]{0,300})', raw)
+            if _action_m:
+                _action = _action_m.group(1)
+                # inject truncado → tratar como continue (new_steps incompleto)
+                if _action == "inject":
+                    log(f"reflect: JSON truncado (inject), convertendo em continue para evitar steps incompletos")
+                    _action = "continue"
+                parsed = {
+                    "action": _action,
+                    "reasoning": _reason_m.group(1) if _reason_m else "JSON truncado",
+                    "new_steps": [], "question": "",
+                }
+                log(f"reflect: JSON truncado mas recuperado: action={_action}")
+            else:
+                log(f"JSON invalido do LLM (reflect). Raw response:\n{raw[:1000]}")
+                raise ValueError("JSON invalido")
     except Exception as exc:
         log(f"reflect LLM falhou ({exc}), continuando")
         parsed = {"action": "continue", "reasoning": str(exc), "new_steps": [], "question": ""}
