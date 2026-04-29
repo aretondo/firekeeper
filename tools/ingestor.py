@@ -29,6 +29,17 @@ from dotenv import load_dotenv
 
 STEP_NAME = "ingestor"
 
+TOOL_META = {
+    "name": "ingestor",
+    "description": "Chunka o .md canônico, gera embeddings e indexa no ChromaDB. Marca tasks chunk e embed como done no batch manifest.",
+    "applicable_when": ["tasks.format=done"],
+    "inputs": {"file": "caminho do .md", "collection": "nome da collection ChromaDB", "batch_id": "ID do batch", "item_index": "índice do item"},
+    "outputs": {"chunks_inserted": "número de chunks indexados", "doc_id": "ID do documento"},
+    "cli_template": "ingestor.py --file {md_file} --collection {persona} --batch-id {batch_id} --item-index {item_index}",
+    "produces_task": "embed",
+    "sandbox": False,
+}
+
 # batch_manager lives in the same tools/ directory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:

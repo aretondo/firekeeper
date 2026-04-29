@@ -37,6 +37,18 @@ from typing import Any
 from dotenv import load_dotenv
 
 STEP_NAME = "interpreter"
+
+TOOL_META = {
+    "name": "interpreter",
+    "description": "Reescreve o conteúdo formatado em narrativa de 3ª pessoa para melhorar a qualidade semântica dos embeddings. Appenda '## Interpretação' ao .md.",
+    "applicable_when": ["tasks.format=done"],
+    "inputs": {"file": "caminho do .md formatado", "batch_id": "ID do batch", "item_index": "índice do item"},
+    "outputs": {"chars_added": "caracteres adicionados", "file": "caminho do .md atualizado"},
+    "cli_template": "interpreter.py --file {md_file} --batch-id {batch_id} --item-index {item_index} --persona {persona}",
+    "produces_task": "interpret",
+    "sandbox": False,
+}
+
 SECTION_MARKER = "## Interpretação"
 
 # Limite de chars por segmento enviado ao LLM (segurança de contexto)

@@ -1,4 +1,4 @@
-﻿"""
+"""
 app.py — Firekeeper: Interface chat tipo WhatsApp.
 
 Toda a interação acontece via chat natural.
@@ -295,10 +295,75 @@ def delete_doc_from_memory(persona: str, doc_id: str, md_file: str) -> dict:
         return {"error": str(exc)}
 
 
+
+# ---------------------------------------------------------------------------
+# Pipeline dinâmica (planner + executor)
+# ---------------------------------------------------------------------------
+
+def _execute_item_pipeline(
+    batch_id: str,
+    persona: str,
+    item: dict,
+    item_index: int,
+    progress_cb=None,
+    force_tasks: dict | None = None,
+) -> dict:
+    """Planeja e executa a pipeline para um único item do batch.
+
+    Args:
+        force_tasks: se fornecido, substitui o tasks dict antes de planejar
+                     (usado para forçar re-processamento de steps já concluídos)
+    """
+    from dotenv import load_dotenv as _ldotenv
+    _ldotenv(ROOT / ".env", override=True)
+    use_planner_llm = _os.getenv("USE_PLANNER_LLM", "false").lower() == "true"
+
+    md_file = (item.get("tool_outputs", {}).get("format", {}) or {}).get("markdown_file", "")
+    tasks = force_tasks if force_tasks is not None else dict(item.get("tasks", {}))
+
+    item_state = {
+        "batch_id": batch_id,
+        "item_index": item_index,
+        "persona": persona,
+        "title": item.get("title", ""),
+        "source_type": item.get("source_type", ""),
+        "downloaded_file": item.get("downloaded_file", ""),
+        "md_file": md_file,
+        "tasks": tasks,
+    }
+
+    from executor import execute_plan, load_config as exec_load_config
+    from tool_registry import get_catalog
+    from planner import plan as do_plan, _default_pipeline
+
+    exec_cfg = exec_load_config()
+
+    if use_planner_llm:
+        catalog = get_catalog()
+        planned = do_plan(item_state, persona, catalog, exec_cfg)
+    else:
+        planned = _default_pipeline(item_state)
+        planned["source"] = "fallback"
+
+    if progress_cb:
+        source_label = "\U0001f916" if planned.get("source") == "llm" else "\U0001f4cb"
+        steps = [s["tool"] for s in planned.get("pipeline", [])]
+        steps_str = " \u2192 ".join(steps) if steps else "(nenhum step pendente)"
+        progress_cb(f"{source_label} {steps_str}")
+
+    return execute_plan(
+        plan=planned,
+        item_state=item_state,
+        persona=persona,
+        cfg=exec_cfg,
+        progress_cb=progress_cb,
+    )
+
+
 def process_specific_items(
     batch_id: str, persona: str, indices: list[int], pipeline_status
 ) -> dict:
-    """Roda o pipeline (format → interpret → ingest) para um subset de itens do batch."""
+    """Roda o pipeline dinâmico para um subset de itens do batch."""
     try:
         from tools.batch_manager import AppConfig as BMConfig, load_batch
         batch = load_batch(batch_id, persona, BMConfig())
@@ -309,44 +374,29 @@ def process_specific_items(
     total_chunks = 0
     ok = 0
 
+    # Force-reset: re-roda format/interpret/embed independente do estado atual
+    FORCE_PENDING = {
+        "format": "pending", "interpret": "pending", "chunk": "pending", "embed": "pending",
+    }
+
     for idx in indices:
         if idx < 0 or idx >= len(items):
             continue
         item = items[idx]
-        pipeline_status.update(label=f"📝 Formatando item {idx}...")
-        fmt = run_tool(
-            str(TOOLS_DIR / "formatter.py"),
-            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
-            timeout=120,
-        )
-        if is_error(fmt):
-            st.warning(f"⚠️ Formatter falhou (item {idx}): {fmt['error']}")
-            continue
-        md_file = fmt.get("file", "")
-        if not md_file:
-            continue
 
-        pipeline_status.update(label=f"🧠 Interpretando item {idx}...")
-        itp = run_tool(
-            str(TOOLS_DIR / "interpreter.py"),
-            "--file", md_file,
-            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
-            timeout=600,
-        )
-        if is_error(itp):
-            st.warning(f"⚠️ Interpretação falhou (item {idx}): {itp.get('error', '?')} — indexando só o original")
+        def _cb(msg: str, _idx: int = idx) -> None:
+            pipeline_status.update(label=f"[item {_idx}] {msg}")
 
-        pipeline_status.update(label=f"🧩 Indexando item {idx}...")
-        ing = run_tool(
-            str(TOOLS_DIR / "ingestor.py"),
-            "--file", md_file, "--collection", persona,
-            "--batch-id", batch_id, "--item-index", str(idx),
-            timeout=240,
+        pipeline_status.update(label=f"\u2699\ufe0f Planejando pipeline (item {idx})...")
+        result = _execute_item_pipeline(
+            batch_id, persona, item, idx,
+            progress_cb=_cb,
+            force_tasks={**dict(item.get("tasks", {})), **FORCE_PENDING},
         )
-        if is_error(ing):
-            st.warning(f"⚠️ Indexação falhou (item {idx}): {ing['error']}")
+        if is_error(result):
+            st.warning(f"\u26a0\ufe0f Pipeline falhou (item {idx}): {result['error']}")
             continue
-        total_chunks += ing.get("chunks_inserted", 0)
+        total_chunks += result.get("chunks_inserted", 0)
         ok += 1
 
     if ok == 0:
@@ -365,6 +415,7 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
     if not items:
         return {"error": "Batch sem itens.", "step": "app"}
 
+    # --- Fase 1: Transcri\u00e7\u00e3o (streaming) para itens de \u00e1udio ---
     for item in items:
         transcribe_state = item.get("tasks", {}).get("transcribe", "pending")
         if transcribe_state in {"done", "skipped"}:
@@ -372,7 +423,7 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         audio_path = item.get("downloaded_file") or item.get("file", "")
         if not audio_path:
             continue
-        pipeline_status.update(label=f"🎙️ Transcrevendo `{item.get('title', batch_id)}`...")
+        pipeline_status.update(label=f"\U0001f399\ufe0f Transcrevendo `{item.get('title', batch_id)}`...")
         wp = st.empty()
         tr = run_tool_streaming(
             wp,
@@ -383,51 +434,39 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         )
         wp.empty()
         if is_error(tr):
-            st.warning(f"⚠️ Transcrição falhou: {tr['error']}")
+            st.warning(f"\u26a0\ufe0f Transcri\u00e7\u00e3o falhou: {tr['error']}")
 
-    pipeline_status.update(label="📝 Formatando e indexando...")
+    # Reload batch ap\u00f3s transcri\u00e7\u00e3o para refletir tasks atualizadas
+    try:
+        from tools.batch_manager import AppConfig as BMConfig, load_batch as _lb
+        batch = _lb(batch_id, persona, BMConfig())
+        items = batch.get("items", [])
+    except Exception:
+        pass
+
+    # --- Fase 2: Pipeline din\u00e2mica (format \u2192 interpret \u2192 ingest) ---
+    pipeline_status.update(label="\U0001f4dd Formatando e indexando...")
     total_chunks = 0
     fmt_ok = 0
-    for idx in range(len(items)):
-        fmt = run_tool(
-            str(TOOLS_DIR / "formatter.py"),
-            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
-            timeout=120,
-        )
-        if is_error(fmt):
-            st.warning(f"⚠️ Formatação falhou (item {idx}): {fmt['error']}")
-            continue
-        md_file = fmt.get("file", "")
-        if not md_file:
-            continue
 
-        pipeline_status.update(label=f"🧠 Interpretando conteúdo (item {idx})...")
-        itp = run_tool(
-            str(TOOLS_DIR / "interpreter.py"),
-            "--file", md_file,
-            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
-            timeout=600,
-        )
-        if is_error(itp):
-            st.warning(f"⚠️ Interpretação falhou (item {idx}): {itp.get('error', '?')} — indexando só o original")
+    for idx, item in enumerate(items):
+        def _cb(msg: str, _idx: int = idx) -> None:
+            pipeline_status.update(label=f"[item {_idx}] {msg}")
 
-        ing = run_tool(
-            str(TOOLS_DIR / "ingestor.py"),
-            "--file", md_file, "--collection", persona,
-            "--batch-id", batch_id, "--item-index", str(idx),
-            timeout=240,
-        )
-        if is_error(ing):
-            st.warning(f"⚠️ Indexação falhou (item {idx}): {ing['error']}")
+        pipeline_status.update(label=f"\u2699\ufe0f Planejando pipeline (item {idx})...")
+        result = _execute_item_pipeline(batch_id, persona, item, idx, progress_cb=_cb)
+
+        if is_error(result):
+            st.warning(f"\u26a0\ufe0f Pipeline falhou (item {idx}): {result['error']}")
             continue
-        total_chunks += ing.get("chunks_inserted", 0)
+        total_chunks += result.get("chunks_inserted", 0)
         fmt_ok += 1
 
     if fmt_ok == 0:
         return {"error": "Nenhum item foi indexado com sucesso.", "step": "format/index"}
 
     pipeline_status.update(
-        label=f"✅ {total_chunks} fragmento(s) na memória de {persona}.",
+        label=f"\u2705 {total_chunks} fragmento(s) na mem\u00f3ria de {persona}.",
         state="complete",
     )
     return {"chunks_inserted": total_chunks, "batch_id": batch_id, "items_indexed": fmt_ok}
@@ -439,12 +478,13 @@ def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
     mp3_path = item.get("downloaded_file", "")
     title = item.get("title", batch_id)
 
-    with st.status(f"Retomando — {title}", expanded=True) as status:
+    with st.status(f"Retomando \u2014 {title}", expanded=True) as status:
+        # --- Transcri\u00e7\u00e3o (streaming, se necess\u00e1rio) ---
         if tasks.get("transcribe") not in {"done", "skipped"}:
             if not mp3_path:
-                status.update(label="❌ Arquivo de áudio não encontrado.", state="error")
+                status.update(label="\u274c Arquivo de \u00e1udio n\u00e3o encontrado.", state="error")
                 return
-            status.update(label="🎙️ Transcrevendo...")
+            status.update(label="\U0001f399\ufe0f Transcrevendo...")
             wp = st.empty()
             tr = run_tool_streaming(
                 wp, str(TOOLS_DIR / "transcriber.py"),
@@ -452,48 +492,37 @@ def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
             )
             wp.empty()
             if is_error(tr):
-                status.update(label="❌ Falha na transcrição.", state="error")
+                status.update(label="\u274c Falha na transcri\u00e7\u00e3o.", state="error")
                 st.error(tr["error"])
                 return
+            # Recarrega item para refletir transcribe=done
+            try:
+                from tools.batch_manager import AppConfig as BMConfig, load_batch
+                _batch = load_batch(batch_id, persona, BMConfig())
+                _items = _batch.get("items", [])
+                if item_index < len(_items):
+                    item = _items[item_index]
+            except Exception:
+                pass
 
-        status.update(label="📝 Formatando...")
-        fmt = run_tool(
-            str(TOOLS_DIR / "formatter.py"),
-            "--batch-id", batch_id, "--item-index", str(item_index), "--persona", persona,
-            timeout=120,
-        )
-        if is_error(fmt):
-            status.update(label="❌ Falha na formatação.", state="error")
-            st.error(fmt["error"])
-            return
+        # --- Pipeline din\u00e2mica ---
+        status.update(label="\u2699\ufe0f Planejando pipeline...")
 
+        def _cb(msg: str) -> None:
+            status.update(label=msg)
 
-        status.update(label="� Interpretando conteúdo...")
-        itp = run_tool(
-            str(TOOLS_DIR / "interpreter.py"),
-            "--file", fmt.get("file", ""),
-            "--batch-id", batch_id, "--item-index", str(item_index), "--persona", persona,
-            timeout=600,
-        )
-        if is_error(itp):
-            st.warning(f"⚠️ Interpretação falhou: {itp.get('error', '?')} — indexando só o original")
+        result = _execute_item_pipeline(batch_id, persona, item, item_index, progress_cb=_cb)
 
-        status.update(label="🧩 Indexando...")
-        ing = run_tool(
-            str(TOOLS_DIR / "ingestor.py"),
-            "--file", fmt.get("file", ""), "--collection", persona,
-            "--batch-id", batch_id, "--item-index", str(item_index),
-            timeout=240,
-        )
-        if is_error(ing):
-            status.update(label="❌ Falha na indexação.", state="error")
-            st.error(ing["error"])
+        if is_error(result):
+            status.update(label="\u274c Falha na pipeline.", state="error")
+            st.error(result["error"])
             return
 
         status.update(
-            label=f"✅ {ing.get('chunks_inserted', 0)} fragmento(s) indexado(s).",
+            label=f"\u2705 {result.get('chunks_inserted', 0)} fragmento(s) indexado(s).",
             state="complete",
         )
+
 
 
 def prepare_url_batch(persona: str, url: str, progress_status) -> dict:

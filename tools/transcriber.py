@@ -32,6 +32,17 @@ from batch_manager import find_batch_item_for_audio, update_item_task_status
 
 STEP_NAME = "transcriber"
 
+TOOL_META = {
+    "name": "transcriber",
+    "description": "Transcreve arquivos de áudio locais para texto usando Whisper via Ollama.",
+    "applicable_when": ["source_type=audio_file", "source_type=audio", "tasks.download=done"],
+    "inputs": {"input": "caminho do arquivo de áudio (.mp3/.wav)", "persona": "nome da persona"},
+    "outputs": {"raw_file": "caminho do arquivo de transcrição .txt"},
+    "cli_template": "transcriber.py --input {downloaded_file} --persona {persona}",
+    "produces_task": "transcribe",
+    "sandbox": False,
+}
+
 
 @dataclass
 class AppConfig:

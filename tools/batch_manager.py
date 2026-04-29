@@ -476,3 +476,52 @@ def get_batch_status(batch_id: str, persona: str, cfg: Optional[AppConfig] = Non
         "error_count": error_count,
         "status": batch["status"],
     }
+
+
+def save_item_pipeline(
+    batch_id: str,
+    persona: str,
+    item_index: int,
+    pipeline: List[Dict[str, Any]],
+    pipeline_source: str = "unknown",
+    cfg: Optional[AppConfig] = None,
+) -> None:
+    """Salva o pipeline planejado (e sua fonte) em um item do batch.
+
+    O pipeline é armazenado em item["pipeline"] como lista de steps.
+    Isso permite rastrear qual pipeline foi executada (LLM vs fallback)
+    e quais steps estão done/pending/error.
+
+    Args:
+        batch_id: ID do batch
+        persona: nome da persona
+        item_index: índice do item
+        pipeline: lista de steps [{step, tool, cli_args, produces_task, status}]
+        pipeline_source: "llm" | "fallback" | "manual"
+        cfg: AppConfig
+    """
+    if cfg is None:
+        cfg = AppConfig()
+
+    batch = load_batch(batch_id, persona, cfg)
+    if item_index < 0 or item_index >= len(batch["items"]):
+        raise Exception(f"Índice de item inválido: {item_index}")
+
+    item = batch["items"][item_index]
+    item["pipeline"] = pipeline
+    item["pipeline_source"] = pipeline_source
+
+    # Sincroniza tasks dict com o pipeline (para backward compat com UI)
+    _normalize_item_tasks(item)
+    for step in pipeline:
+        task = step.get("produces_task", "")
+        step_status = step.get("status", "pending")
+        if task and task in item["tasks"]:
+            # Não faz downgrade: done não vira pending
+            current = item["tasks"].get(task, "pending")
+            if current != "done":
+                item["tasks"][task] = step_status
+
+    batch_file = cfg.batches_dir / persona / f"batch_{batch_id}.md"
+    _save_batch_file(batch_file, batch)
+

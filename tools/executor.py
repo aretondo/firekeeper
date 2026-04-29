@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Executor — executa um pipeline planejado pelo planner para um item do batch.
+
+Recebe uma lista de steps [{step, tool, cli_args, produces_task}] e executa
+cada ferramenta em ordem, substituindo template vars pelos outputs dos steps
+anteriores. Atualiza o batch manifest após cada step.
+
+O executor é o único ponto de entrada para execução de pipeline dinâmica.
+A pipeline estática do app.py ainda pode ser usada como fallback.
+
+CLI:
+  python tools/executor.py --plan '<json>' --persona <name> [--dry-run]
+  python tools/executor.py --batch-id <id> --item-index <n> --persona <name> [--dry-run]
+
+Output contract:
+  Success: {
+    "status": "done",
+    "batch_id": "<id>",
+    "item_index": <n>,
+    "steps_executed": <n>,
+    "chunks_inserted": <n>,
+    "pipeline_source": "llm|fallback",
+    "steps": [{"step": 0, "tool": "...", "status": "done"|"error", "output": {...}}]
+  }
+  Error: {"error": "...", "step": "executor"}
+
+Uso como módulo:
+  from tools.executor import execute_plan, load_config
+  cfg = load_config()
+  result = execute_plan(plan, item_state, persona, cfg, progress_cb=lambda msg: ...)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from dotenv import load_dotenv
+
+STEP_NAME = "executor"
+
+TOOLS_DIR = Path(__file__).resolve().parent
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict[str, Any]:
+    root = Path(__file__).resolve().parent.parent
+    load_dotenv(root / ".env", override=True)
+    return {
+        "root": root,
+        "tool_timeouts": {
+            "transcriber": int(os.getenv("TRANSCRIBER_TIMEOUT", "600")),
+            "formatter": int(os.getenv("FORMATTER_TIMEOUT", "120")),
+            "interpreter": int(os.getenv("INTERPRETER_TIMEOUT", "600")),
+            "ingestor": int(os.getenv("INGESTOR_TIMEOUT", "240")),
+            "default": int(os.getenv("TOOL_DEFAULT_TIMEOUT", "300")),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def log(msg: str) -> None:
+    print(f"[{STEP_NAME}] {msg}", file=sys.stderr, flush=True)
+
+
+def emit(payload: dict[str, Any], exit_code: int = 0) -> None:
+    print(json.dumps(payload, ensure_ascii=False))
+    raise SystemExit(exit_code)
+
+
+def emit_error(message: str, exit_code: int = 1) -> None:
+    emit({"error": message, "step": STEP_NAME}, exit_code=exit_code)
+
+
+def _is_error(result: dict[str, Any]) -> bool:
+    return "error" in result
+
+
+def _subprocess_env() -> dict[str, str]:
+    return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+
+def _run_tool(tool_name: str, cli_args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Executa uma ferramenta como subprocess e retorna o JSON de saída."""
+    # Resolve o arquivo da ferramenta
+    tool_file = TOOLS_DIR / f"{tool_name}.py"
+    if not tool_file.exists():
+        # Tenta sandbox
+        sandbox_file = TOOLS_DIR / "sandbox" / f"{tool_name}.py"
+        if sandbox_file.exists():
+            tool_file = sandbox_file
+        else:
+            return {"error": f"Ferramenta '{tool_name}' não encontrada", "step": STEP_NAME}
+
+    # Verifica aprovação para sandbox tools
+    if tool_file.parent.name == "sandbox":
+        from tool_registry import _load_approvals
+        approved = _load_approvals()
+        if tool_name not in approved:
+            return {
+                "error": f"Sandbox tool '{tool_name}' não aprovada. Use approve_sandbox_tool('{tool_name}') para aprovar.",
+                "step": STEP_NAME,
+                "requires_approval": True,
+                "tool_name": tool_name,
+            }
+
+    # Monta argumentos CLI
+    cmd = [sys.executable, str(tool_file)]
+    for key, value in cli_args.items():
+        if value is None or value == "":
+            continue
+        cli_key = f"--{key.replace('_', '-')}"
+        cmd.append(cli_key)
+        cmd.append(str(value))
+
+    timeout = cfg["tool_timeouts"].get(tool_name, cfg["tool_timeouts"]["default"])
+    root = cfg["root"]
+
+    log(f"Executando: {tool_name} {cli_args}")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+            cwd=str(root),
+            env=_subprocess_env(),
+        )
+        if proc.stderr.strip():
+            print(proc.stderr, file=sys.stderr, flush=True)
+        stdout = proc.stdout.strip()
+        if not stdout:
+            return {"error": f"Sem saída. stderr: {proc.stderr.strip()[:300]}", "step": tool_name}
+        start = stdout.find("{")
+        if start < 0:
+            return {"error": f"Nenhum JSON: {stdout[:200]}", "step": tool_name}
+        return json.loads(stdout[start:])
+    except subprocess.TimeoutExpired:
+        return {"error": f"Timeout após {timeout}s", "step": tool_name}
+    except Exception as exc:
+        return {"error": str(exc), "step": tool_name}
+
+
+def _substitute_template_vars(
+    cli_args: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    """Substitui {template_vars} nos cli_args com valores do contexto acumulado."""
+    result = {}
+    for key, val in cli_args.items():
+        if isinstance(val, str) and "{" in val:
+            try:
+                val = val.format(**context)
+            except KeyError:
+                pass  # mantém o template se a chave não existir ainda
+        result[key] = val
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Core execution
+# ---------------------------------------------------------------------------
+
+def execute_plan(
+    plan: dict[str, Any],
+    item_state: dict[str, Any],
+    persona: str,
+    cfg: dict[str, Any],
+    progress_cb: Callable[[str], None] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Executa os steps do plano em ordem.
+
+    Args:
+        plan: output do planner.plan() — contém "pipeline" list
+        item_state: estado atual do item (batch_id, item_index, source_type, etc.)
+        persona: nome da persona
+        cfg: configuração carregada via load_config()
+        progress_cb: callback(msg) chamado antes de cada step (para UI)
+        dry_run: se True, simula sem executar
+
+    Returns:
+        dict com status, steps executados e métricas
+    """
+    pipeline = plan.get("pipeline", [])
+    batch_id = item_state.get("batch_id", "")
+    item_index = item_state.get("item_index", 0)
+
+    if not pipeline:
+        return {
+            "status": "skipped",
+            "batch_id": batch_id,
+            "item_index": item_index,
+            "steps_executed": 0,
+            "reason": "pipeline vazia",
+        }
+
+    # Contexto acumulado — começa com o item_state, vai sendo enriquecido
+    context: dict[str, Any] = {
+        "batch_id": batch_id,
+        "item_index": item_index,
+        "persona": persona,
+        "downloaded_file": item_state.get("downloaded_file", ""),
+        "source_type": item_state.get("source_type", ""),
+        "md_file": item_state.get("md_file", ""),
+    }
+
+    steps_results: list[dict[str, Any]] = []
+    chunks_inserted = 0
+    has_error = False
+
+    for step_def in pipeline:
+        tool_name = step_def.get("tool", "")
+        produces_task = step_def.get("produces_task", "")
+        raw_args = step_def.get("cli_args", {})
+        step_num = step_def.get("step", len(steps_results))
+
+        # Substitui template vars
+        resolved_args = _substitute_template_vars(raw_args, context)
+
+        progress_msg = f"[step {step_num}] {tool_name}"
+        log(progress_msg)
+        if progress_cb:
+            progress_cb(progress_msg)
+
+        if dry_run:
+            result = {"status": "dry_run", "tool": tool_name, "would_run": resolved_args}
+        else:
+            result = _run_tool(tool_name, resolved_args, cfg)
+
+        step_status = "error" if _is_error(result) else "done"
+        steps_results.append({
+            "step": step_num,
+            "tool": tool_name,
+            "produces_task": produces_task,
+            "status": step_status,
+            "output": result,
+        })
+
+        if _is_error(result):
+            log(f"Step '{tool_name}' falhou: {result['error']}")
+            # Erros em transcriber/interpreter não param a pipeline
+            critical_tools = {"formatter", "ingestor"}
+            if tool_name in critical_tools:
+                has_error = True
+                break
+            log(f"Erro não crítico em '{tool_name}', continuando...")
+        else:
+            # Enriquece o contexto com outputs do step
+            if tool_name == "formatter":
+                context["md_file"] = result.get("file", context["md_file"])
+            elif tool_name == "transcriber":
+                context["raw_file"] = result.get("raw_file", "")
+            elif tool_name == "ingestor":
+                chunks_inserted += result.get("chunks_inserted", 0)
+            log(f"Step '{tool_name}' concluído: {step_status}")
+
+    return {
+        "status": "error" if has_error else "done",
+        "batch_id": batch_id,
+        "item_index": item_index,
+        "steps_executed": len(steps_results),
+        "chunks_inserted": chunks_inserted,
+        "pipeline_source": plan.get("source", "unknown"),
+        "planning_reasoning": plan.get("reasoning", ""),
+        "steps": steps_results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Executor: executa pipeline planejada")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--plan", help="JSON do plano (output do planner)")
+    group.add_argument("--batch-id", help="Batch ID (planner será chamado automaticamente)")
+    parser.add_argument("--item-index", type=int, default=0)
+    parser.add_argument("--persona", required=True)
+    parser.add_argument("--dry-run", action="store_true", help="Simula sem executar")
+    parser.add_argument("--no-plan", action="store_true", help="Usa pipeline padrão sem chamar o planner")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cfg = load_config()
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from tool_registry import get_catalog
+    from planner import plan as do_plan, _default_pipeline
+
+    if args.plan:
+        try:
+            planned = json.loads(args.plan)
+        except Exception as exc:
+            emit_error(f"JSON de plano inválido: {exc}")
+        batch_id = ""
+        item_state: dict[str, Any] = {"batch_id": "", "item_index": args.item_index, "persona": args.persona}
+    else:
+        # Carrega item do batch
+        try:
+            from batch_manager import AppConfig as BatchConfig, load_batch
+            batch = load_batch(args.batch_id, args.persona, BatchConfig())
+            items = batch.get("items", [])
+            if args.item_index >= len(items):
+                emit_error(f"item_index {args.item_index} fora do range")
+            item = items[args.item_index]
+            md_file = (item.get("tool_outputs", {}).get("format", {}) or {}).get("markdown_file", "")
+            item_state = {
+                "batch_id": args.batch_id,
+                "item_index": args.item_index,
+                "persona": args.persona,
+                "title": item.get("title", ""),
+                "source_type": item.get("source_type", ""),
+                "downloaded_file": item.get("downloaded_file", ""),
+                "md_file": md_file,
+                "tasks": item.get("tasks", {}),
+            }
+            batch_id = args.batch_id
+        except Exception as exc:
+            emit_error(f"Falha ao carregar batch: {exc}")
+
+        if args.no_plan:
+            planned = _default_pipeline(item_state)
+            planned["source"] = "fallback"
+        else:
+            catalog = get_catalog()
+            planned = do_plan(item_state, args.persona, catalog, cfg)
+
+    result = execute_plan(
+        plan=planned,
+        item_state=item_state,
+        persona=args.persona,
+        cfg=cfg,
+        dry_run=args.dry_run,
+    )
+    emit(result)
+
+
+if __name__ == "__main__":
+    main()

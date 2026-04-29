@@ -63,6 +63,19 @@ from batch_manager import (
     AppConfig,
 )
 
+STEP_NAME = "downloader"
+
+TOOL_META = {
+    "name": "downloader",
+    "description": "Baixa áudios/vídeos de URLs (YouTube, SoundCloud, etc.) e cria um batch manifest. Suporta playlists e URLs únicas.",
+    "applicable_when": ["source_type=url", "source_type=audio"],
+    "inputs": {"url": "URL da mídia ou playlist", "persona": "nome da persona"},
+    "outputs": {"batch_id": "ID do batch criado", "downloaded_file": "caminho do arquivo de áudio"},
+    "cli_template": "downloader.py --url {url} --persona {persona}",
+    "produces_task": "download",
+    "sandbox": False,
+}
+
 
 class DownloaderConfig(AppConfig):
     """Extensão de AppConfig com settings específicos de downloader"""

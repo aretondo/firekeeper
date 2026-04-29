@@ -35,6 +35,18 @@ from batch_manager import DEFAULT_ITEM_TASKS
 
 
 STEP_NAME = "uploader"
+
+TOOL_META = {
+    "name": "uploader",
+    "description": "Faz upload de arquivos locais (PDF, áudio, texto, imagem) criando um batch manifest. Para PDFs, divide em seções de N páginas.",
+    "applicable_when": ["source_type=pdf_file", "source_type=text_file", "source_type=image_file", "source_type=audio_file"],
+    "inputs": {"file": "caminho do arquivo local", "persona": "nome da persona", "type": "tipo: auto|audio|text|pdf|image"},
+    "outputs": {"batch_id": "ID do batch criado", "total_items": "número de items no batch"},
+    "cli_template": "uploader.py --file {file} --persona {persona} --type {source_type}",
+    "produces_task": "download",
+    "sandbox": False,
+}
+
 TEXT_TYPES = {"text", "text_file"}
 PDF_TYPES = {"pdf", "pdf_file"}
 IMAGE_TYPES = {"image", "image_file"}

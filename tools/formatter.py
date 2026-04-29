@@ -38,6 +38,17 @@ from dotenv import load_dotenv
 
 STEP_NAME = "formatter"
 
+TOOL_META = {
+    "name": "formatter",
+    "description": "Formata transcrição bruta ou texto raw em markdown canônico com frontmatter YAML (metadados, tags, summary via LLM).",
+    "applicable_when": ["tasks.transcribe=done", "tasks.transcribe=skipped", "source_type=pdf_file", "source_type=text_file", "source_type=website"],
+    "inputs": {"batch_id": "ID do batch", "item_index": "índice do item", "persona": "nome da persona"},
+    "outputs": {"file": "caminho do .md gerado", "id": "doc_id UUID"},
+    "cli_template": "formatter.py --batch-id {batch_id} --item-index {item_index} --persona {persona}",
+    "produces_task": "format",
+    "sandbox": False,
+}
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from batch_manager import (
