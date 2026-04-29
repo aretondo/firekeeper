@@ -62,6 +62,14 @@ _PLAN_REQUIRED_ACTIONS = {"teach", "search_web", "summarize_memory"}
 # Actions that never require a plan
 _PLAN_NOT_REQUIRED_ACTIONS = {"confirm", "reject", "list", "create_persona", "lobotomize"}
 
+# Detecta intenção de treinar com arquivos locais (sem URL)
+LOCAL_FILE_PATTERN = re.compile(
+    r"\b(mp3s?|áudios?|audios?|arquivos?|pdfs?|docs?|planilhas?|v[ií]deos?|wavs?|m4as?|oggs?)\b"
+    r"|\b(tenho\s+(?:aqui|local|no\s+pc|na\s+m[aá]quina)|vou\s+(?:enviar|mandar|subir|upload)\b)"
+    r"|\b(upload|enviar\s+(?:arquivos?|mp3|áudio|pdf)|arquivos?\s+locais?)\b",
+    re.IGNORECASE,
+)
+
 TEACH_KEYWORDS = re.compile(
     r"\b(guarda|salva|adiciona|aprende|memoriza|ensina|registra|coloca na mem[oó]ria|adicione|aprenda)\b",
     re.IGNORECASE,
@@ -160,7 +168,7 @@ Possíveis ações:
 - "unknown": não foi possível identificar a intenção.
 
 Formato de saída por ação:
-teach:          {"action":"teach",          "persona":"<nome>", "url":"<url>", "note":"<nota>"}
+teach:          {"action":"teach",          "persona":"<nome>", "url":"<url ou vazio>", "note":"<nota>", "local_files":<true se sem URL e menciona arquivos/mp3/upload, false caso contrário>}
 ask:            {"action":"ask",            "persona":"<nome>", "question":"<pergunta>", "detail_level":"normal|detailed"}
 list:           {"action":"list",           "persona":"<nome ou vazio>"}
 confirm:        {"action":"confirm"}
@@ -176,7 +184,7 @@ Regras:
 - Para ask: "detail_level" deve ser "detailed" quando o usuário pede mais detalhes/exemplos/completo, caso contrário "normal".
 - Se o usuário pedir para buscar SOMENTE na memória, sem ir à internet, ou usar frases como "na sua memória", "apenas na memória", "não procure na internet" → use "ask" mesmo que contenha palavras de busca.
 - persona (em teach/ask/list/search_web) deve ser lowercase, sem acentos, sem espaços. Se não mencionada, use "".
-- Se a ação for "teach" mas não houver URL na mensagem, verifique se é search_web antes de retornar unknown.
+- Se a ação for "teach" mas não houver URL: se o usuário mencionar mp3, áudio, pdf, vídeo, arquivos ou que vai enviar/fazer upload → retorne teach com url="" e local_files=true. Só retorne unknown se não houver nenhuma indicação de conteúdo.
 - Retorne APENAS o JSON. Nenhum outro texto."""
 
 
@@ -279,13 +287,25 @@ def heuristic_parse(message: str, persona_hint: str | None, known_personas: list
         query = m.group(1).strip() if m else ""
         return {"action": "lobotomize", "persona": persona, "query": query, "source": "heuristic"}
 
+    # Arquivos locais (sem URL) → teach com local_files=True
+    if LOCAL_FILE_PATTERN.search(message) and not url_match:
+        _local_note = re.sub(LOCAL_FILE_PATTERN, "", message).strip()
+        return {
+            "action": "teach",
+            "persona": persona,
+            "url": "",
+            "note": _local_note,
+            "local_files": True,
+            "source": "heuristic",
+        }
+
     # URL present + teach keyword → teach
     if url and TEACH_KEYWORDS.search(message):
-        return {"action": "teach", "persona": persona, "url": url, "note": "", "source": "heuristic"}
+        return {"action": "teach", "persona": persona, "url": url, "note": "", "local_files": False, "source": "heuristic"}
 
     # URL present with no question signals → treat as teach
     if url and not ASK_KEYWORDS.search(message):
-        return {"action": "teach", "persona": persona, "url": url, "note": "", "source": "heuristic"}
+        return {"action": "teach", "persona": persona, "url": url, "note": "", "local_files": False, "source": "heuristic"}
 
     if LIST_KEYWORDS.search(message):
         return {"action": "list", "persona": persona, "source": "heuristic"}
@@ -344,14 +364,23 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
 
     if action == "teach":
         if not result.get("url"):
-            return {
-                "action": "unknown",
-                "raw_message": message,
-                "suggestion": "Comando de ensino sem URL detectada. Inclua o link do áudio.",
-                "source": "llm",
-            }
-        result.setdefault("persona", "")
-        result.setdefault("note", "")
+            # Sem URL: verifica se o usuário quer enviar arquivos locais
+            if LOCAL_FILE_PATTERN.search(message):
+                result["url"] = ""
+                result["local_files"] = True
+                result.setdefault("persona", "")
+                result.setdefault("note", "")
+            else:
+                return {
+                    "action": "unknown",
+                    "raw_message": message,
+                    "suggestion": "Comando de ensino sem URL detectada. Inclua o link do áudio ou mencione que vai enviar arquivos locais (mp3, pdf, etc.).",
+                    "source": "llm",
+                }
+        else:
+            result.setdefault("persona", "")
+            result.setdefault("note", "")
+            result.setdefault("local_files", False)
 
     elif action == "ask":
         result.setdefault("persona", "")
@@ -418,7 +447,9 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
 
     # goal: derive a concise description of what the user wants
     if action == "teach":
-        goal = f"Ingerir e memorizar conteúdo para a persona {result.get('persona', '')}"
+        _lf = result.get("local_files", False)
+        _src = "arquivos locais" if _lf else result.get("url", "")
+        goal = f"Ingerir e memorizar conteúdo ({_src}) para a persona {result.get('persona', '')}"
     elif action == "ask":
         goal = result.get("question", message)[:120]
     elif action == "search_web":
@@ -447,6 +478,7 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
     if action in _PLAN_NOT_REQUIRED_ACTIONS:
         requires_plan = False
     elif action in _PLAN_REQUIRED_ACTIONS:
+        # teach com arquivos locais → sempre precisa de plano (upload step + ingestão)
         requires_plan = True
     elif action == "ask":
         # complex ask (contains multiple question marks, long, or has urls) → needs plan
@@ -468,9 +500,14 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
     result.setdefault("entities", entities)
     result.setdefault("context", "")
     result.setdefault("constraints", [])
+    # detected_sources: URLs da mensagem + marcador de arquivos locais pendentes
+    detected_sources: list[str] = list(urls)
+    if result.get("local_files"):
+        detected_sources.append("__local_files__")
+
     result["requires_plan"] = requires_plan
     result["plan_id_to_resume"] = plan_id_to_resume
-    result["detected_sources"] = urls
+    result["detected_sources"] = detected_sources
     return result
 
 

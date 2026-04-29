@@ -80,7 +80,7 @@ def _load_cfg() -> dict[str, Any]:
     load_dotenv(root / ".env", override=True)
     return {
         "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
-        "ollama_model": os.getenv("OLLAMA_PLANNER_MODEL") or os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
+        "ollama_model": os.getenv("OLLAMA_CODER_MODEL") or os.getenv("OLLAMA_PLANNER_MODEL") or os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
         "timeout": int(os.getenv("PLANNER_TIMEOUT", "120")),
     }
 
