@@ -346,8 +346,7 @@ def resume_plan(
             "ingestor":          {"file": "{md_file}", "collection": persona, "batch_id": "{batch_id}"},
             "downloader":        {"url": source_path, "persona": persona},
             "source_classifier": {"source": source_path, "persona": persona},
-        }
-        return m.get(tool_name, {"source": source_path, "persona": persona})
+        }        return m.get(tool_name, {"source": source_path, "persona": persona})
 
     # Injeta steps de ingestao para cada fonte
     ingest_steps: list[dict[str, Any]] = []

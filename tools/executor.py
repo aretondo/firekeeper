@@ -415,14 +415,19 @@ def execute_meta_plan(
     _VALID_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor",
                     "sandbox_manager", "downloader", "source_classifier", "coder", "plan_store"}
 
+    # Tools que aceitam --persona como argumento CLI
+    _PERSONA_TOOLS = {"uploader", "transcriber", "formatter", "interpreter",
+                      "source_classifier", "coder", "plan_store"}
+
     while i < len(remaining):
         step_def = remaining[i]
         tool_name = step_def.get("tool", "")
         step_idx = step_def.get("step", i)
         raw_args = dict(step_def.get("cli_args", {}))
 
-        # Injeta persona se ausente
-        raw_args.setdefault("persona", persona)
+        # Injeta persona apenas nas tools que aceitam o argumento
+        if tool_name in _PERSONA_TOOLS:
+            raw_args.setdefault("persona", persona)
 
         cli_args = _substitute_template_vars(raw_args, context)
 

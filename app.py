@@ -124,6 +124,18 @@ import os as _os
 _SUBPROCESS_ENV = {**_os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 
 
+def _reload_plan_from_store(plan_id: str, persona: str) -> dict:
+    """Recarrega o plano do plan_store para o session_state (atualiza steps/status após execução)."""
+    try:
+        sys.path.insert(0, str(TOOLS_DIR))
+        from plan_store import load_plan as _lp
+        updated = _lp(plan_id, persona)
+        st.session_state.open_plans[plan_id] = updated
+        return updated
+    except Exception:
+        return st.session_state.open_plans.get(plan_id, {})
+
+
 def run_tool(*args: str, timeout: int = 300) -> dict:
     cmd = [sys.executable] + [str(a) for a in args]
     tool_name = Path(args[0]).stem if args else "?"
@@ -1521,6 +1533,8 @@ if _is_standby_routing:
                 _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_rs.get("status", ""), "⚙️")
                 st.write(f"{_si} {_rs.get('title') or _rs.get('tool', '?')}")
         _res_exec_status_val = _res_exec_result.get("status", "")
+        # Recarrega plano do disk (steps/status atualizados pelo executor)
+        _reload_plan_from_store(_active_pid, _resume_persona)
         if is_error(_res_exec_result):
             chat_add("assistant", _resume_reply)
             chat_add("assistant", f"❌ Falha na execução: {_res_exec_result['error']}")
@@ -1615,6 +1629,8 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_es.get("status", ""), "⚙️")
                     st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}")
             _exec_status_val = _exec_result.get("status", "")
+            # Recarrega plano do disk (steps/status atualizados pelo executor)
+            _reload_plan_from_store(_new_plan_id, _exec_persona)
             if is_error(_exec_result):
                 chat_add("assistant", f"❌ Falha na execução do plano: {_exec_result['error']}")
             elif _exec_status_val == "standby":
