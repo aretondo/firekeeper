@@ -78,6 +78,8 @@ _DEFAULTS: dict = {
     "open_plans": {},             # {plan_id: {name, state, persona, steps}}
     "execution_panel_steps": [],  # steps para o painel direito
     "standby_uploads": [],        # arquivos enviados enquanto plano em standby
+    # ---- Ambiente ativo ----
+    "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -992,7 +994,7 @@ with st.sidebar:
 
     st.divider()
 
-    st.caption("📎 Enviar arquivo")
+    st.caption("📎 Arquivos para treino")
     sidebar_uploads = st.file_uploader(
         "Arquivos",
         type=["mp3", "wav", "m4a", "aac", "ogg", "txt", "pdf",
@@ -1001,22 +1003,49 @@ with st.sidebar:
         label_visibility="collapsed",
         key="sidebar_uploader",
     )
+    # Sincroniza pasta de uploads com o widget automaticamente (sem botão)
+    if st.session_state.active_persona:
+        _up_dir = ROOT / "data" / "uploads" / st.session_state.active_persona
+        _up_dir.mkdir(parents=True, exist_ok=True)
+        _widget_names = {f.name for f in (sidebar_uploads or [])}
+        # Remove do disco arquivos que foram removidos do widget
+        for _existing in list(_up_dir.iterdir()):
+            if _existing.name not in _widget_names:
+                _existing.unlink(missing_ok=True)
+                print(f"[app] upload removido: {_existing.name}", file=__import__('sys').stderr, flush=True)
+        # Salva arquivos novos
+        for _f in (sidebar_uploads or []):
+            _dest = _up_dir / _f.name
+            if not _dest.exists():
+                _dest.write_bytes(_f.getbuffer())
+                print(f"[app] upload salvo: {_dest}", file=__import__('sys').stderr, flush=True)
     if sidebar_uploads:
-        if st.button(
-            "� Salvar na pasta de uploads",
-            disabled=not st.session_state.active_persona,
-        ):
-            persona = st.session_state.active_persona
-            _up_dir = ROOT / "data" / "uploads" / persona
-            _up_dir.mkdir(parents=True, exist_ok=True)
-            _saved = []
-            for f in sidebar_uploads:
-                _dest = _up_dir / f.name
-                _dest.write_bytes(f.getbuffer())
-                _saved.append(f.name)
-                print(f"[app] arquivo salvo: {_dest}", file=sys.stderr, flush=True)
-            st.success(f"✅ {len(_saved)} arquivo(s) salvo(s) em uploads/{persona}/")
-            st.rerun()
+        st.caption(f"✅ {len(sidebar_uploads)} arquivo(s) prontos.")
+
+    st.divider()
+
+    # Seletor de ambiente
+    _ROOMS = {
+        "sala_de_aula":    ("🎓 Sala de Aula",    "Treinamento e ingestão de dados"),
+        "atelie":          ("🎨 Ateliê",           "Criação e assistência — sem ingestão"),
+        "sala_de_debates": ("💬 Sala de Debates",  "Debates entre personas"),
+    }
+    _room_keys = list(_ROOMS.keys())
+    _room_labels = [v[0] for v in _ROOMS.values()]
+    _cur_room = st.session_state.get("active_room", "sala_de_aula")
+    _room_idx = _room_keys.index(_cur_room) if _cur_room in _room_keys else 0
+    _sel_room = st.selectbox(
+        "Ambiente",
+        options=_room_keys,
+        format_func=lambda k: _ROOMS[k][0],
+        index=_room_idx,
+        key="room_selector",
+        label_visibility="visible",
+    )
+    if _sel_room != _cur_room:
+        st.session_state.active_room = _sel_room
+        st.rerun()
+    st.caption(_ROOMS[_sel_room][1])
 
     st.divider()
 
@@ -1430,6 +1459,30 @@ url = (intent.get("url") or "").strip()
 question = (intent.get("question") or "").strip() or user_input
 
 # ---------------------------------------------------------------------------
+# Filtro de ambiente: restringe ações conforme o ambiente ativo
+# ---------------------------------------------------------------------------
+_active_room = st.session_state.get("active_room", "sala_de_aula")
+
+_INGEST_ACTIONS = {"teach"}          # ações que envolvem ingestão de dados
+_CREATE_ACTIONS = {"search_web", "chat", "create", "coder"}  # ações de criação/assistência
+
+if _active_room == "sala_de_aula" and action not in _INGEST_ACTIONS and action != "unknown":
+    # Sala de aula: apenas ingestão
+    chat_add("assistant", (
+        f"🎓 **Sala de Aula** — aqui só treino/ingestão de dados para a persona.\n\n"
+        f"Sua mensagem parece ser de `{action}`. Mude para **Ateliê** ou **Sala de Debates** para esse tipo de ação."
+    ))
+    st.rerun()
+
+if _active_room == "atelie" and action in _INGEST_ACTIONS:
+    # Ateliê: sem ingestão
+    chat_add("assistant", (
+        "🎨 **Ateliê** — aqui não há ingestão de dados.\n\n"
+        "Para treinar a persona com novos arquivos, vá para a **Sala de Aula**."
+    ))
+    st.rerun()
+
+# ---------------------------------------------------------------------------
 # Meta Planner routing — when intent requires a multi-step plan
 # ---------------------------------------------------------------------------
 
@@ -1557,6 +1610,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         "entities": intent.get("entities", {}),
         "constraints": intent.get("constraints", []),
         "detected_sources": intent.get("detected_sources", []),
+        "room": _active_room,  # ambiente ativo — restringe tools disponíveis no plano
     }
     with st.spinner("🧠 Planejando..."):
         _plan_result = run_tool(

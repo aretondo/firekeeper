@@ -180,6 +180,12 @@ Retorne SOMENTE um JSON valido neste formato:
 - Arquivos locais enviados pelo usuario ficam em: data/uploads/<persona>/<nome_do_arquivo>
 - Se o caminho real do arquivo for conhecido no context, use-o em cli_args (nao use <placeholders>)
 - Se o caminho nao for conhecido ainda, use state="standby" para aguardar o usuario enviar o arquivo
+
+REGRAS POR AMBIENTE (context.room):
+- sala_de_aula: SOMENTE tools de ingestao (uploader, transcriber, formatter, interpreter, ingestor, downloader, source_classifier). NAO use coder, search, chat.
+- atelie: NUNCA use uploader/ingestor/transcriber para ingestao. Use coder, interpreter, source_classifier para criacao e assistencia.
+- sala_de_debates: Crie planos de debate com multiplas personas. Pode usar qualquer tool de consulta mas NAO ingestao.
+- Se context.room nao estiver definido, siga o comportamento padrao.
 """
 
 
