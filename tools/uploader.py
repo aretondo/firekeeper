@@ -78,7 +78,7 @@ def load_config() -> AppConfig:
         data_dir=root / os.getenv("DATA_DIR", "data"),
         personas_dir=root / os.getenv("PERSONAS_DIR", "personas"),
         vision_model=os.getenv("OLLAMA_VISION_MODEL", "llava:7b"),
-        pdf_pages_per_section=int(os.getenv("PDF_PAGES_PER_SECTION", "20")),
+        pdf_pages_per_section=int(os.getenv("PDF_PAGES_PER_SECTION", "10")),
         text_chars_per_section=int(os.getenv("TEXT_CHARS_PER_SECTION", "12000")),
     )
 
