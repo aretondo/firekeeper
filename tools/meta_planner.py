@@ -193,9 +193,16 @@ Retorne SOMENTE um JSON:
 }
 
 - continue: prosseguir para o proximo step normalmente
-- inject: inserir novos steps antes dos restantes (new_steps preenchido)
+- inject: inserir novos steps antes dos restantes (new_steps preenchido com steps validos do catalogo)
 - ask: pausar e perguntar algo ao usuario (question preenchido)
 - done: objetivo atingido, nao ha mais steps necessarios
+
+REGRAS CRITICAS:
+1. Se o resultado tiver "error" com "nao encontrada" ou "not found" → retorne ask com a descricao do problema. NUNCA injete tools que nao existem.
+2. Se o resultado tiver CLI usage/args error ("error: the following arguments are required") → retorne ask explicando que os argumentos estao incorretos.
+3. NAO invente ferramentas como debugger, dev_env_checker, dependency_installer — elas NAO existem.
+4. Injete novos steps SOMENTE com tools reais: uploader, transcriber, formatter, interpreter, ingestor, downloader, source_classifier.
+5. Erros em steps anteriores NAO devem ser corrigidos injetando mais steps — use ask para informar o usuario.
 """
 
 
@@ -328,6 +335,20 @@ def resume_plan(
     if plan.get("state") not in {"standby", "planning"}:
         raise ValueError(f"Plano nao esta em standby: state={plan.get('state')}")
 
+    # cli_args corretos para cada tool do pipeline de ingestao
+    def _tool_cli_args(tool_name: str, source_path: str, persona: str) -> dict[str, Any]:
+        """Retorna cli_args corretos para cada tool do pipeline."""
+        m: dict[str, dict[str, Any]] = {
+            "uploader":          {"file": source_path, "persona": persona, "type": "auto"},
+            "transcriber":       {"input": "{downloaded_file}", "persona": persona},
+            "formatter":         {"batch_id": "{batch_id}", "item_index": "0", "persona": persona},
+            "interpreter":       {"file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0", "persona": persona},
+            "ingestor":          {"file": "{md_file}", "collection": persona, "batch_id": "{batch_id}"},
+            "downloader":        {"url": source_path, "persona": persona},
+            "source_classifier": {"source": source_path, "persona": persona},
+        }
+        return m.get(tool_name, {"source": source_path, "persona": persona})
+
     # Injeta steps de ingestao para cada fonte
     ingest_steps: list[dict[str, Any]] = []
     step_offset = 0
@@ -343,7 +364,7 @@ def resume_plan(
                 "title": f"Ingerir {src_type}: {Path(source_path).name if source_path else '?'}",
                 "tool": tool_name,
                 "description": f"Processar fonte {src_type}",
-                "cli_args": {"source": source_path, "persona": persona},
+                "cli_args": _tool_cli_args(tool_name, source_path, persona),
                 "produces": "ingestao",
                 "depends_on": [],
                 "status": "pending",

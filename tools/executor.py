@@ -387,6 +387,12 @@ def execute_meta_plan(
     steps_completed = 0
     chunks_total = 0
     i = 0
+    consecutive_errors = 0
+    MAX_CONSECUTIVE_ERRORS = 3
+
+    # Tools válidas — impede inject de tools imaginárias pelo reflect
+    _VALID_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor",
+                    "downloader", "source_classifier", "coder", "plan_store"}
 
     while i < len(remaining):
         step_def = remaining[i]
@@ -429,6 +435,35 @@ def execute_meta_plan(
             result = _run_tool(tool_name, cli_args, cfg)
 
         step_status = "error" if _is_error(result) else "done"
+
+        # Detecta erros críticos que não devem ir ao reflect (tool não existe / CLI errado)
+        if _is_error(result):
+            err_msg = result.get("error", "")
+            is_tool_missing = "não encontrada" in err_msg or "not found" in err_msg.lower()
+            is_cli_error = "required:" in err_msg or "usage:" in err_msg.lower()
+            consecutive_errors += 1
+
+            if is_tool_missing or is_cli_error or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                reason = (
+                    f"Erro no step '{tool_name}': {err_msg[:200]}. "
+                    + ("Tool não encontrada no sistema. " if is_tool_missing else "")
+                    + ("Argumentos CLI incorretos — verifique os inputs esperados pela tool. " if is_cli_error else "")
+                    + ("Muitos erros consecutivos — o plano precisa ser revisado. " if consecutive_errors >= MAX_CONSECUTIVE_ERRORS else "")
+                ).strip()
+                log(f"Erro crítico em '{tool_name}' (missing={is_tool_missing}, cli={is_cli_error}, n={consecutive_errors}) → standby")
+                update_plan_state(plan_id, persona, "standby", pending_reason=reason,
+                                  step_index=step_idx, step_status="error",
+                                  execution_entry={"event": f"step_{tool_name}", "status": "error", "output": err_msg[:300]})
+                return {
+                    "status": "standby",
+                    "plan_id": plan_id,
+                    "question": reason,
+                    "steps_completed": steps_completed,
+                    "chunks_inserted": chunks_total,
+                }
+        else:
+            consecutive_errors = 0
+
         update_plan_state(
             plan_id, persona, "running",
             step_index=step_idx, step_status=step_status,
@@ -476,12 +511,20 @@ def execute_meta_plan(
 
         if action == "inject":
             new_steps = reflect_out.get("new_steps", [])
-            for j, ns in enumerate(new_steps):
+            # Filtra steps com tools que não existem no catálogo
+            valid_new = [s for s in new_steps if s.get("tool", "") in _VALID_TOOLS]
+            invalid = [s.get("tool") for s in new_steps if s.get("tool", "") not in _VALID_TOOLS]
+            if invalid:
+                log(f"reflect inject ignorado: tools inválidas {invalid}")
+            for j, ns in enumerate(valid_new):
                 ns["step"] = step_idx + 1 + j
                 ns.setdefault("status", "pending")
                 ns.setdefault("cli_args", {})
-            remaining = remaining[: i + 1] + new_steps + remaining[i + 1:]
-            log(f"reflect inject: {len(new_steps)} novos step(s) adicionados")
+            if valid_new:
+                remaining = remaining[: i + 1] + valid_new + remaining[i + 1:]
+                log(f"reflect inject: {len(valid_new)} novos step(s) adicionados")
+            else:
+                log(f"reflect inject: nenhum step válido injetado")
 
         # continue → próximo step
         i += 1
