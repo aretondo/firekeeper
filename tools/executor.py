@@ -292,7 +292,7 @@ def execute_plan(
 # Meta-plan execution (Plan-and-Solve+ + ReAct reflect loop)
 # ---------------------------------------------------------------------------
 
-def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[str, Any]) -> None:
+def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[str, Any], cfg: dict[str, Any] | None = None) -> None:
     """Atualiza o contexto acumulado com outputs relevantes de cada tool."""
     if _is_error(result):
         return
@@ -301,6 +301,26 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
             context["batch_id"] = result["batch_id"]
         if result.get("downloaded_file"):
             context["downloaded_file"] = result["downloaded_file"]
+        elif tool_name == "uploader" and result.get("batch_id") and cfg:
+            # uploader não retorna downloaded_file diretamente — lê do batch manifest
+            try:
+                import json as _json
+                _root = cfg["root"]
+                _persona = context.get("persona", "")
+                _bid = result["batch_id"]
+                _batch_files = list((_root / "data" / "batches" / _persona).glob(f"batch_{_bid}*.md"))
+                if _batch_files:
+                    _text = _batch_files[0].read_text(encoding="utf-8")
+                    # Procura por linha com downloaded_file no YAML do batch
+                    for _line in _text.splitlines():
+                        if "downloaded_file:" in _line:
+                            _val = _line.split("downloaded_file:", 1)[1].strip().strip("'\"")
+                            if _val:
+                                context["downloaded_file"] = _val
+                                log(f"uploader → downloaded_file={_val[:80]}")
+                                break
+            except Exception as _exc:
+                log(f"não foi possível ler downloaded_file do batch: {_exc}")
     elif tool_name == "transcriber":
         if result.get("batch_id"):
             context["batch_id"] = result["batch_id"]
@@ -474,7 +494,7 @@ def execute_meta_plan(
             },
         )
 
-        _enrich_meta_context(context, tool_name, result)
+        _enrich_meta_context(context, tool_name, result, cfg)
         chunks_total += result.get("chunks_inserted", 0)
         steps_completed += 1
 

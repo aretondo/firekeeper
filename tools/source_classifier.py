@@ -56,10 +56,10 @@ _EXT_MAP: dict[str, str] = {
 }
 
 _PIPELINE_HINT: dict[str, list[str]] = {
-    "pdf":                  ["formatter", "interpreter", "ingestor"],
-    "audio_file":           ["transcriber", "formatter", "interpreter", "ingestor"],
-    "video_file":           ["transcriber", "formatter", "interpreter", "ingestor"],
-    "text_file":            ["formatter", "interpreter", "ingestor"],
+    "pdf":                  ["uploader", "formatter", "interpreter", "ingestor"],
+    "audio_file":           ["uploader", "transcriber", "formatter", "interpreter", "ingestor"],
+    "video_file":           ["uploader", "transcriber", "formatter", "interpreter", "ingestor"],
+    "text_file":            ["uploader", "formatter", "interpreter", "ingestor"],
     "image":                ["vision_extractor", "formatter", "ingestor"],
     "archive":              ["extract_zip", "__reclassify__"],
     "youtube":              ["downloader", "transcriber", "formatter", "interpreter", "ingestor"],
@@ -67,7 +67,7 @@ _PIPELINE_HINT: dict[str, list[str]] = {
     "youtube_playlist":     ["playlist_extractor", "downloader", "transcriber", "formatter", "interpreter", "ingestor"],
     "soundcloud_playlist":  ["playlist_extractor", "downloader", "transcriber", "formatter", "interpreter", "ingestor"],
     "webpage":              ["downloader", "formatter", "interpreter", "ingestor"],
-    "spreadsheet":          ["formatter", "interpreter", "ingestor"],
+    "spreadsheet":          ["uploader", "formatter", "interpreter", "ingestor"],
     "context_note":         [],
 }
 

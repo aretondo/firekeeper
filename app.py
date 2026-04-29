@@ -1193,31 +1193,17 @@ with col_exec:
         st.rerun()
 
 with col_chat:
-    # Standby banner: quando o plano ativo está em standby
+    # (standby banner movido para abaixo das mensagens)
     _active_pid = st.session_state.get("active_plan_id")
     _is_standby = False
+    _is_error_standby = False
     if _active_pid and _active_pid in st.session_state.get("open_plans", {}):
         _plan_state = st.session_state.open_plans[_active_pid].get("state", "")
         if _plan_state == "standby":
             _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
             _is_error_standby = _reason.startswith("Erro no step") or _reason.startswith("Muitos erros")
-            if _is_error_standby:
-                # Plano parou por erro de execução — não é espera de arquivo
-                st.error(f"❌ **Plano com erro:** {_reason}")
-                st.caption("Use o botão 🗑 para apagar este plano e iniciar um novo.")
-            else:
+            if not _is_error_standby:
                 _is_standby = True
-                st.warning(f"⏸ **Plano aguardando:** {_reason or 'informações necessárias'}")
-                st.caption("Envie os arquivos mp3/pdf pela caixa abaixo **ou** responda no chat.")
-                _standby_files = st.file_uploader(
-                    "📎 Arquivos para retomar o plano",
-                    accept_multiple_files=True,
-                    key="standby_uploader",
-                    label_visibility="visible",
-                )
-                if _standby_files:
-                    st.session_state.standby_uploads = [f for f in _standby_files]
-                    st.success(f"✅ {len(_standby_files)} arquivo(s) prontos. Envie uma mensagem no chat para continuar.")
 
 # ---------------------------------------------------------------------------
 # Área de chat principal
@@ -1241,6 +1227,26 @@ with col_chat:
                             rel = _os.path.relpath(s.get("file"), str(ROOT))
                             st.markdown(f"Arquivo: `{rel}` — Persona: **{s.get('persona','')}**")
                         st.divider()
+
+    # Standby banner: aparece ABAIXO das mensagens de chat
+    if _active_pid and _active_pid in st.session_state.get("open_plans", {}):
+        if _is_error_standby:
+            _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
+            st.error(f"❌ **Plano com erro:** {_reason}")
+            st.caption("Use o botão 🗑 para apagar este plano e iniciar um novo.")
+        elif _is_standby:
+            _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
+            st.warning(f"⏸ **Plano aguardando:** {_reason or 'informações necessárias'}")
+            st.caption("Envie os arquivos mp3/pdf pela caixa abaixo **ou** responda no chat.")
+            _standby_files = st.file_uploader(
+                "📎 Arquivos para retomar o plano",
+                accept_multiple_files=True,
+                key="standby_uploader",
+                label_visibility="visible",
+            )
+            if _standby_files:
+                st.session_state.standby_uploads = [f for f in _standby_files]
+                st.success(f"✅ {len(_standby_files)} arquivo(s) prontos. Envie uma mensagem no chat para continuar.")
 
 # ---------------------------------------------------------------------------
 # Ingest em tela cheia (executado fora de qualquer coluna — largura total)
@@ -1455,8 +1461,17 @@ if _is_standby_routing:
         # state == "standby": chamar meta_planner --resume com inputs do usuário
         _standby_files = st.session_state.get("standby_uploads", [])
         _sources_for_resume = []
+        _saved_paths: list[Path] = []
         if _standby_files:
-            _cls_args = ["--files"] + [f.name for f in _standby_files]
+            # Salvar arquivos em disco antes de passar para source_classifier/executor
+            _uploads_dir = ROOT / "data" / "uploads" / _resume_persona
+            _uploads_dir.mkdir(parents=True, exist_ok=True)
+            for _uf in _standby_files:
+                _dest = _uploads_dir / _uf.name
+                _dest.write_bytes(_uf.getbuffer())
+                _saved_paths.append(_dest)
+                print(f"[app] arquivo salvo: {_dest}", file=sys.stderr, flush=True)
+            _cls_args = ["--files"] + [str(p) for p in _saved_paths]
             _cls_result = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_cls_args, timeout=15)
             _sources_for_resume = _cls_result.get("sources", [])
         if user_input.strip():
