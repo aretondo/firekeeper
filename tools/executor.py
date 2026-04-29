@@ -100,8 +100,31 @@ def _has_placeholder(cli_args: dict[str, Any]) -> list[str]:
     return placeholders
 
 
+# Args CLI válidos por tool — impede que reflect injete args inválidos
+_TOOL_VALID_ARGS: dict[str, set[str]] = {
+    "uploader":          {"file", "persona", "type", "pages_per_section", "chars_per_section"},
+    "transcriber":       {"input", "persona", "model", "device", "no_vad", "force"},
+    "formatter":         {"batch_id", "item_index", "persona"},
+    "interpreter":       {"file", "batch_id", "item_index", "persona"},
+    "ingestor":          {"file", "collection", "batch_id", "item_index"},
+    "downloader":        {"url", "persona"},
+    "source_classifier": {"files", "urls", "text", "persona"},
+}
+
+
+def _sanitize_cli_args(tool_name: str, cli_args: dict[str, Any]) -> dict[str, Any]:
+    """Remove args inválidos para a tool (evita erros 'unrecognized arguments')."""
+    valid = _TOOL_VALID_ARGS.get(tool_name)
+    if valid is None:
+        return cli_args  # tool desconhecida — passa tudo
+    return {k: v for k, v in cli_args.items() if k in valid}
+
+
 def _run_tool(tool_name: str, cli_args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """Executa uma ferramenta como subprocess e retorna o JSON de saída."""
+    # Sanitiza args para evitar "unrecognized arguments" por inject do reflect
+    cli_args = _sanitize_cli_args(tool_name, cli_args)
+
     # Resolve o arquivo da ferramenta
     tool_file = TOOLS_DIR / f"{tool_name}.py"
     if not tool_file.exists():

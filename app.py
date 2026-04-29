@@ -1003,27 +1003,19 @@ with st.sidebar:
     )
     if sidebar_uploads:
         if st.button(
-            "📤 Preparar para confirmação",
-            disabled=st.session_state.pipeline_running or not st.session_state.active_persona,
+            "� Salvar na pasta de uploads",
+            disabled=not st.session_state.active_persona,
         ):
             persona = st.session_state.active_persona
-            st.session_state.pipeline_running = True
+            _up_dir = ROOT / "data" / "uploads" / persona
+            _up_dir.mkdir(parents=True, exist_ok=True)
+            _saved = []
             for f in sidebar_uploads:
-                chat_add("user", f"📎 Arquivo: `{f.name}`")
-                with st.status(f"Preparando `{f.name}`...", expanded=True) as ps:
-                    result = prepare_upload_batch(persona, f, ps)
-                if is_error(result):
-                    chat_add("assistant", f"❌ Falha ao preparar `{f.name}`: {result['error']}")
-                else:
-                    st.session_state.pending_action = result
-                    snippet = result["preview"][:300].replace("\n", " ")
-                    chat_add(
-                        "assistant",
-                        f"Preparei **{f.name}** para a memória de **{persona}**.\n\n"
-                        f"**Preview:**\n> {snippet}\n\n"
-                        f"Quer guardar na memória? Use os botões ou responda **sim**.",
-                    )
-            st.session_state.pipeline_running = False
+                _dest = _up_dir / f.name
+                _dest.write_bytes(f.getbuffer())
+                _saved.append(f.name)
+                print(f"[app] arquivo salvo: {_dest}", file=sys.stderr, flush=True)
+            st.success(f"✅ {len(_saved)} arquivo(s) salvo(s) em uploads/{persona}/")
             st.rerun()
 
     st.divider()
@@ -1249,16 +1241,7 @@ with col_chat:
         elif _is_standby:
             _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
             st.warning(f"⏸ **Plano aguardando:** {_reason or 'informações necessárias'}")
-            st.caption("Envie os arquivos mp3/pdf pela caixa abaixo **ou** responda no chat.")
-            _standby_files = st.file_uploader(
-                "📎 Arquivos para retomar o plano",
-                accept_multiple_files=True,
-                key="standby_uploader",
-                label_visibility="visible",
-            )
-            if _standby_files:
-                st.session_state.standby_uploads = [f for f in _standby_files]
-                st.success(f"✅ {len(_standby_files)} arquivo(s) prontos. Envie uma mensagem no chat para continuar.")
+            st.caption("Envie o(s) arquivo(s) pela barra lateral 📎 e depois envie uma mensagem no chat para continuar.")
 
 # ---------------------------------------------------------------------------
 # Ingest em tela cheia (executado fora de qualquer coluna — largura total)
@@ -1471,19 +1454,13 @@ if _is_standby_routing:
         ) if _steps_preview else f"▶️ Executando plano `{_active_pid}`..."
     else:
         # state == "standby": chamar meta_planner --resume com inputs do usuário
-        _standby_files = st.session_state.get("standby_uploads", [])
+        # Escaneia pasta de uploads da persona para encontrar arquivos enviados via sidebar
+        _uploads_dir = ROOT / "data" / "uploads" / _resume_persona
+        _uploads_dir.mkdir(parents=True, exist_ok=True)
+        _uploaded_files = sorted(_uploads_dir.iterdir()) if _uploads_dir.exists() else []
         _sources_for_resume = []
-        _saved_paths: list[Path] = []
-        if _standby_files:
-            # Salvar arquivos em disco antes de passar para source_classifier/executor
-            _uploads_dir = ROOT / "data" / "uploads" / _resume_persona
-            _uploads_dir.mkdir(parents=True, exist_ok=True)
-            for _uf in _standby_files:
-                _dest = _uploads_dir / _uf.name
-                _dest.write_bytes(_uf.getbuffer())
-                _saved_paths.append(_dest)
-                print(f"[app] arquivo salvo: {_dest}", file=sys.stderr, flush=True)
-            _cls_args = ["--files"] + [str(p) for p in _saved_paths]
+        if _uploaded_files:
+            _cls_args = ["--files"] + [str(p) for p in _uploaded_files]
             _cls_result = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_cls_args, timeout=15)
             _sources_for_resume = _cls_result.get("sources", [])
         if user_input.strip():
@@ -1507,7 +1484,6 @@ if _is_standby_routing:
 
         _resumed_plan = _resume_result.get("plan", {})
         st.session_state.open_plans[_active_pid] = _resumed_plan
-        st.session_state.standby_uploads = []
         _steps_preview = [s.get("title", s.get("tool", "?")) for s in _resumed_plan.get("steps", [])[:5]]
         _resume_reply = (
             f"🔄 **Plano retomado!** Próximos steps:\n\n"
@@ -1598,6 +1574,8 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
     if _new_plan_id:
         st.session_state.open_plans[_new_plan_id] = _new_plan
         st.session_state.active_plan_id = _new_plan_id
+        # Força o selectbox a re-renderizar com o novo plano selecionado
+        st.session_state.pop("exec_plan_selector", None)
         _clarifs = _new_plan.get("clarifications_needed", [])
         _steps_preview = [s.get("title", s.get("tool", "?")) for s in _new_plan.get("steps", [])[:5]]
         _reply = f"🧠 **Plano criado:** `{_new_plan_id}`\n\n"
