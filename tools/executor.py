@@ -409,10 +409,11 @@ def execute_meta_plan(
     i = 0
     consecutive_errors = 0
     MAX_CONSECUTIVE_ERRORS = 3
+    steps_run: list[dict[str, Any]] = []  # histórico para retorno ao app
 
     # Tools válidas — impede inject de tools imaginárias pelo reflect
     _VALID_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor",
-                    "downloader", "source_classifier", "coder", "plan_store"}
+                    "sandbox_manager", "downloader", "source_classifier", "coder", "plan_store"}
 
     while i < len(remaining):
         step_def = remaining[i]
@@ -445,7 +446,10 @@ def execute_meta_plan(
 
         label = step_def.get("title") or tool_name
         progress_msg = f"[step {step_idx}] {label[:60]}"
-        log(progress_msg)
+        log(f"{'='*60}")
+        log(f"STEP {step_idx}: {label}")
+        log(f"  tool     : {tool_name}")
+        log(f"  cli_args : {json.dumps(cli_args, ensure_ascii=False)}")
         if progress_cb:
             progress_cb(progress_msg)
 
@@ -480,9 +484,13 @@ def execute_meta_plan(
                     "question": reason,
                     "steps_completed": steps_completed,
                     "chunks_inserted": chunks_total,
+                    "steps_run": steps_run,
                 }
         else:
             consecutive_errors = 0
+
+        log(f"  result   : status={step_status} {'error='+result.get('error','')[:120] if step_status=='error' else 'ok'}")
+        steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": step_status})
 
         update_plan_state(
             plan_id, persona, "running",
@@ -518,6 +526,7 @@ def execute_meta_plan(
                 "question": question,
                 "steps_completed": steps_completed,
                 "chunks_inserted": chunks_total,
+                "steps_run": steps_run,
             }
 
         if action == "done":
@@ -527,6 +536,7 @@ def execute_meta_plan(
                 "plan_id": plan_id,
                 "steps_completed": steps_completed,
                 "chunks_inserted": chunks_total,
+                "steps_run": steps_run,
             }
 
         if action == "inject":
@@ -550,11 +560,14 @@ def execute_meta_plan(
         i += 1
 
     update_plan_state(plan_id, persona, "done")
+    log(f"{'='*60}")
+    log(f"PLANO CONCLUÍDO: {plan_id} — {steps_completed} steps, {chunks_total} chunks")
     return {
         "status": "done",
         "plan_id": plan_id,
         "steps_completed": steps_completed,
         "chunks_inserted": chunks_total,
+        "steps_run": steps_run,
     }
 
 

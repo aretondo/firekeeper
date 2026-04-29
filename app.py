@@ -1506,13 +1506,20 @@ if _is_standby_routing:
     # Auto-executa os steps pendentes do plano (independente de ser standby ou resuming)
     _exec_plan = st.session_state.open_plans[_active_pid]
     if _exec_plan.get("steps"):
-        with st.status(f"⚙️ Executando plano `{_active_pid}`...", expanded=True):
-            _res_exec_result = run_tool(
+        with st.status(f"⚙️ Executando plano `{_active_pid}`...", expanded=True) as _res_exec_status:
+            _res_progress = st.empty()
+            _res_exec_result = run_tool_streaming(
+                _res_progress,
                 str(TOOLS_DIR / "executor.py"),
                 "--plan-id", _active_pid,
                 "--persona", _resume_persona,
                 timeout=600,
             )
+            # Mostra steps executados no card
+            _res_steps = _res_exec_result.get("steps_run", [])
+            for _rs in _res_steps:
+                _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_rs.get("status", ""), "⚙️")
+                st.write(f"{_si} {_rs.get('title') or _rs.get('tool', '?')}")
         _res_exec_status_val = _res_exec_result.get("status", "")
         if is_error(_res_exec_result):
             chat_add("assistant", _resume_reply)
@@ -1594,14 +1601,19 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         if _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
             _exec_persona = intent_persona or active_persona
             with st.status(f"⚙️ Executando plano `{_new_plan_id}`...", expanded=True) as _exec_status:
-                def _exec_progress(msg: str) -> None:
-                    _exec_status.update(label=msg)
-                _exec_result = run_tool(
+                _exec_progress_ph = st.empty()
+                _exec_result = run_tool_streaming(
+                    _exec_progress_ph,
                     str(TOOLS_DIR / "executor.py"),
                     "--plan-id", _new_plan_id,
                     "--persona", _exec_persona,
-                    timeout=300,
+                    timeout=600,
                 )
+                # Mostra steps executados no card
+                _exec_steps_run = _exec_result.get("steps_run", [])
+                for _es in _exec_steps_run:
+                    _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_es.get("status", ""), "⚙️")
+                    st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}")
             _exec_status_val = _exec_result.get("status", "")
             if is_error(_exec_result):
                 chat_add("assistant", f"❌ Falha na execução do plano: {_exec_result['error']}")
