@@ -256,13 +256,22 @@ def initial_plan(
         s.setdefault("status", "pending")
         s.setdefault("depends_on", [])
 
+    _state = parsed.get("state", "running")
+    _clarifs = parsed.get("clarifications_needed", [])
+    log(f"plano gerado: {plan_id} state={_state} steps={len(steps)} clarifications={len(_clarifs)}")
+    for i, s in enumerate(steps):
+        log(f"  step[{i}] tool={s.get('tool','?')} title={s.get('title','')[:50]}")
+    if _clarifs:
+        for q in _clarifs:
+            log(f"  clarification: {q[:100]}")
+
     return {
         "plan_id": plan_id,
         "goal": goal,
         "persona": persona,
-        "state": parsed.get("state", "running"),
+        "state": _state,
         "reasoning": parsed.get("reasoning", ""),
-        "clarifications_needed": parsed.get("clarifications_needed", []),
+        "clarifications_needed": _clarifs,
         "steps": steps,
         "created": datetime.now().isoformat(),
     }
@@ -377,7 +386,9 @@ def resume_plan(
         yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
-    log(f"plano retomado: {plan_id}, {len(ingest_steps)} steps de ingestao injetados")
+    log(f"plano retomado: {plan_id}, {len(ingest_steps)} steps de ingestao injetados, {len(remaining)} steps existentes remanescentes")
+    for i, s in enumerate(new_steps):
+        log(f"  step[{i}] tool={s.get('tool','?')} title={s.get('title','')[:50]}")
     return updated_data
 
 

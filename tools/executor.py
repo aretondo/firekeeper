@@ -91,6 +91,15 @@ def _subprocess_env() -> dict[str, str]:
     return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 
 
+def _has_placeholder(cli_args: dict[str, Any]) -> list[str]:
+    """Retorna lista de chaves cujos valores ainda são placeholders (<...>)."""
+    placeholders = []
+    for k, v in cli_args.items():
+        if isinstance(v, str) and v.startswith("<") and v.endswith(">"):
+            placeholders.append(f"{k}={v}")
+    return placeholders
+
+
 def _run_tool(tool_name: str, cli_args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """Executa uma ferramenta como subprocess e retorna o JSON de saída."""
     # Resolve o arquivo da ferramenta
@@ -389,6 +398,24 @@ def execute_meta_plan(
         raw_args.setdefault("persona", persona)
 
         cli_args = _substitute_template_vars(raw_args, context)
+
+        # Detecta placeholders não resolvidos (ex: file="<caminho_do_arquivo.mp3>")
+        bad = _has_placeholder(cli_args)
+        if bad:
+            question = (
+                f"Preciso dos valores reais para continuar o step '{tool_name}'. "
+                f"Ainda são placeholders: {', '.join(bad)}. "
+                f"Por favor, informe os arquivos/caminhos necessários."
+            )
+            log(f"Placeholder detectado em '{tool_name}': {bad} → pedindo ao usuário")
+            update_plan_state(plan_id, persona, "standby", pending_reason=question)
+            return {
+                "status": "standby",
+                "plan_id": plan_id,
+                "question": question,
+                "steps_completed": steps_completed,
+                "chunks_inserted": chunks_total,
+            }
 
         label = step_def.get("title") or tool_name
         progress_msg = f"[step {step_idx}] {label[:60]}"

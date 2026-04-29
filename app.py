@@ -125,6 +125,8 @@ _SUBPROCESS_ENV = {**_os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"
 
 def run_tool(*args: str, timeout: int = 300) -> dict:
     cmd = [sys.executable] + [str(a) for a in args]
+    tool_name = Path(args[0]).stem if args else "?"
+    print(f"[app] → {tool_name} {' '.join(str(a) for a in args[1:])}", file=sys.stderr, flush=True)
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
@@ -135,16 +137,24 @@ def run_tool(*args: str, timeout: int = 300) -> dict:
             print(proc.stderr, file=sys.stderr, flush=True)
         stdout = proc.stdout.strip()
         if not stdout:
+            print(f"[app] ← {tool_name} SEM SAÍDA (stderr: {proc.stderr.strip()[:200]})", file=sys.stderr, flush=True)
             return {"error": f"Sem saída. stderr: {proc.stderr.strip()[:300]}", "step": "app"}
         start = stdout.find("{")
         if start < 0:
+            print(f"[app] ← {tool_name} SEM JSON: {stdout[:200]}", file=sys.stderr, flush=True)
             return {"error": f"Nenhum JSON: {stdout[:200]}", "step": "app"}
-        return json.loads(stdout[start:])
+        result = json.loads(stdout[start:])
+        status = result.get("status") or ("error" if "error" in result else "ok")
+        print(f"[app] ← {tool_name} status={status}", file=sys.stderr, flush=True)
+        return result
     except subprocess.TimeoutExpired:
+        print(f"[app] ← {tool_name} TIMEOUT ({timeout}s)", file=sys.stderr, flush=True)
         return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
     except json.JSONDecodeError as exc:
+        print(f"[app] ← {tool_name} JSON ERROR: {exc}", file=sys.stderr, flush=True)
         return {"error": f"JSON inválido: {exc}", "step": "app"}
     except Exception as exc:
+        print(f"[app] ← {tool_name} EXCEPTION: {exc}", file=sys.stderr, flush=True)
         return {"error": str(exc), "step": "app"}
 
 
