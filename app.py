@@ -1151,16 +1151,17 @@ with col_chat:
         if _plan_state == "standby":
             _is_standby = True
             _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
-            st.warning(f"⏸ **Plano em espera** — {_reason or 'aguardando informações'}")
-            st.caption("Envie os arquivos/URLs necessários ou descreva no chat para retomar.")
+            st.warning(f"⏸ **Plano aguardando:** {_reason or 'informações necessárias'}")
+            st.caption("Envie os arquivos mp3/pdf pela caixa abaixo **ou** responda no chat.")
             _standby_files = st.file_uploader(
                 "📎 Arquivos para retomar o plano",
                 accept_multiple_files=True,
                 key="standby_uploader",
-                label_visibility="collapsed",
+                label_visibility="visible",
             )
             if _standby_files:
                 st.session_state.standby_uploads = [f for f in _standby_files]
+                st.success(f"✅ {len(_standby_files)} arquivo(s) prontos. Envie uma mensagem no chat para continuar.")
 
 # ---------------------------------------------------------------------------
 # Área de chat principal
@@ -1379,47 +1380,94 @@ _active_pid = st.session_state.get("active_plan_id")
 _is_standby_routing = (
     _active_pid
     and _active_pid in st.session_state.get("open_plans", {})
-    and st.session_state.open_plans[_active_pid].get("state") == "standby"
+    and st.session_state.open_plans[_active_pid].get("state") in {"standby", "resuming"}
 )
 
 if _is_standby_routing:
-    # User sent message/files while plan is in standby → resume
-    _standby_files = st.session_state.get("standby_uploads", [])
-    _sources_for_resume = []
-    if _standby_files:
-        # Classify uploaded files
-        _cls_args = ["--files"] + [f.name for f in _standby_files]
-        _cls_result = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_cls_args, timeout=15)
-        _sources_for_resume = _cls_result.get("sources", [])
-    if user_input.strip():
-        # also extract urls embedded in the text
-        _ctx_args = ["--text", user_input]
-        _cls_text = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_ctx_args, timeout=15)
-        _sources_for_resume += _cls_text.get("sources", [])
+    _active_plan_state = st.session_state.open_plans[_active_pid].get("state", "standby")
+    _resume_persona = intent_persona or active_persona
 
-    with st.spinner("🔄 Retomando plano..."):
-        _resume_result = run_tool(
-            str(TOOLS_DIR / "meta_planner.py"),
-            "--resume",
-            "--plan-id", _active_pid,
-            "--persona", intent_persona or active_persona,
-            "--sources-json", json.dumps(_sources_for_resume),
-            "--context-note", user_input,
-            timeout=90,
-        )
-    if is_error(_resume_result):
-        chat_add("assistant", f"❌ Erro ao retomar plano: {_resume_result['error']}")
+    if _active_plan_state == "resuming":
+        # Plano já foi retomado mas executor não rodou ainda — executa direto
+        _resumed_plan = st.session_state.open_plans[_active_pid]
+        _steps_preview = [s.get("title", s.get("tool", "?")) for s in _resumed_plan.get("steps", [])[:5] if s.get("status","pending") == "pending"]
+        _resume_reply = (
+            f"▶️ **Continuando plano `{_active_pid}`...**\n\n"
+            + "\n".join(f"⏳ {t}" for t in _steps_preview[:5])
+        ) if _steps_preview else f"▶️ Executando plano `{_active_pid}`..."
     else:
+        # state == "standby": chamar meta_planner --resume com inputs do usuário
+        _standby_files = st.session_state.get("standby_uploads", [])
+        _sources_for_resume = []
+        if _standby_files:
+            _cls_args = ["--files"] + [f.name for f in _standby_files]
+            _cls_result = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_cls_args, timeout=15)
+            _sources_for_resume = _cls_result.get("sources", [])
+        if user_input.strip():
+            _ctx_args = ["--text", user_input]
+            _cls_text = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_ctx_args, timeout=15)
+            _sources_for_resume += _cls_text.get("sources", [])
+
+        with st.spinner("🔄 Retomando plano..."):
+            _resume_result = run_tool(
+                str(TOOLS_DIR / "meta_planner.py"),
+                "--resume",
+                "--plan-id", _active_pid,
+                "--persona", _resume_persona,
+                "--sources-json", json.dumps(_sources_for_resume),
+                "--context-note", user_input,
+                timeout=90,
+            )
+        if is_error(_resume_result):
+            chat_add("assistant", f"❌ Erro ao retomar plano: {_resume_result['error']}")
+            st.rerun()
+
         _resumed_plan = _resume_result.get("plan", {})
         st.session_state.open_plans[_active_pid] = _resumed_plan
         st.session_state.standby_uploads = []
         _steps_preview = [s.get("title", s.get("tool", "?")) for s in _resumed_plan.get("steps", [])[:5]]
-        chat_add(
-            "assistant",
+        _resume_reply = (
             f"🔄 **Plano retomado!** Próximos steps:\n\n"
-            + "\n".join(f"- {t}" for t in _steps_preview)
-            + ("\n- ..." if len(_resumed_plan.get("steps", [])) > 5 else ""),
+            + "\n".join(f"⏳ {t}" for t in _steps_preview)
+            + ("\n- ..." if len(_resumed_plan.get("steps", [])) > 5 else "")
         )
+
+    # Auto-executa os steps pendentes do plano (independente de ser standby ou resuming)
+    _exec_plan = st.session_state.open_plans[_active_pid]
+    if _exec_plan.get("steps"):
+        with st.status(f"⚙️ Executando plano `{_active_pid}`...", expanded=True):
+            _res_exec_result = run_tool(
+                str(TOOLS_DIR / "executor.py"),
+                "--plan-id", _active_pid,
+                "--persona", _resume_persona,
+                timeout=600,
+            )
+        _res_exec_status_val = _res_exec_result.get("status", "")
+        if is_error(_res_exec_result):
+            chat_add("assistant", _resume_reply)
+            chat_add("assistant", f"❌ Falha na execução: {_res_exec_result['error']}")
+        elif _res_exec_status_val == "standby":
+            _q = _res_exec_result.get("question", "")
+            st.session_state.open_plans[_active_pid]["state"] = "standby"
+            st.session_state.open_plans[_active_pid]["pending_reason"] = _q
+            _n_done = _res_exec_result.get("steps_completed", 0)
+            chat_add(
+                "assistant",
+                _resume_reply + f"\n\n⏸ **Pausado** após {_n_done} step(s).\n\n**Pergunta:** {_q}",
+            )
+        elif _res_exec_status_val == "done":
+            st.session_state.open_plans[_active_pid]["state"] = "done"
+            _n_steps = _res_exec_result.get("steps_completed", 0)
+            _n_chunks = _res_exec_result.get("chunks_inserted", 0)
+            _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
+            chat_add(
+                "assistant",
+                _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}.",
+            )
+        else:
+            chat_add("assistant", _resume_reply)
+    else:
+        chat_add("assistant", _resume_reply)
     st.rerun()
 
 _requires_plan = intent.get("requires_plan", False)
