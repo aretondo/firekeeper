@@ -280,6 +280,195 @@ def execute_plan(
 
 
 # ---------------------------------------------------------------------------
+# Meta-plan execution (Plan-and-Solve+ + ReAct reflect loop)
+# ---------------------------------------------------------------------------
+
+def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[str, Any]) -> None:
+    """Atualiza o contexto acumulado com outputs relevantes de cada tool."""
+    if _is_error(result):
+        return
+    if tool_name in {"downloader", "uploader"}:
+        if result.get("batch_id"):
+            context["batch_id"] = result["batch_id"]
+        if result.get("downloaded_file"):
+            context["downloaded_file"] = result["downloaded_file"]
+    elif tool_name == "transcriber":
+        if result.get("batch_id"):
+            context["batch_id"] = result["batch_id"]
+        if result.get("raw_file"):
+            context["raw_file"] = result["raw_file"]
+    elif tool_name == "formatter":
+        if result.get("file"):
+            context["md_file"] = result["file"]
+    elif tool_name == "interpreter":
+        if result.get("markdown_file"):
+            context["md_file"] = result["markdown_file"]
+    elif tool_name == "ingestor":
+        context["chunks_inserted"] = context.get("chunks_inserted", 0) + result.get("chunks_inserted", 0)
+    elif tool_name == "source_classifier":
+        sources = result.get("sources", [])
+        if sources:
+            context["classified_sources"] = sources
+            # First non-context_note source → set as active source
+            primary = next((s for s in sources if s.get("type") != "context_note"), None)
+            if primary and primary.get("source"):
+                context.setdefault("source", primary["source"])
+    elif tool_name == "coder":
+        if result.get("file"):
+            context["generated_tool_file"] = result["file"]
+            context["generated_tool_name"] = result.get("name", "")
+
+
+def execute_meta_plan(
+    plan_id: str,
+    persona: str,
+    cfg: dict[str, Any],
+    progress_cb: Callable[[str], None] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Executa um plano do meta_planner step-by-step com reflect loop ReAct.
+
+    Fluxo por step:
+      1. _run_tool(tool, cli_args) — executa a ferramenta
+      2. _enrich_meta_context() — atualiza o contexto acumulado
+      3. meta_planner.reflect() — decide: continue|inject|ask|done
+         - continue: próximo step normalmente
+         - inject: insere novos steps na fila
+         - ask: muda estado para standby, retorna pergunta ao usuário
+         - done: encerra antecipadamente
+
+    Returns:
+      {"status": "done"|"standby"|"error", "plan_id": ..., "steps_completed": ...,
+       "chunks_inserted": ..., "question": ... (apenas se standby)}
+    """
+    root = cfg["root"]
+    sys.path.insert(0, str(root / "tools"))
+
+    # Lazy imports para evitar problemas de import circular
+    from plan_store import load_plan, update_plan_state
+    from meta_planner import reflect, load_config as mp_load_config
+
+    mp_cfg = mp_load_config()
+
+    try:
+        plan = load_plan(plan_id, persona)
+    except FileNotFoundError as exc:
+        return {"error": str(exc), "step": STEP_NAME}
+
+    goal = plan.get("goal", "")
+    all_steps = plan.get("steps", [])
+
+    # Filtra steps ainda pendentes
+    remaining = [s for s in all_steps if s.get("status") not in {"done", "skipped"}]
+    if not remaining:
+        update_plan_state(plan_id, persona, "done")
+        return {"status": "done", "plan_id": plan_id, "steps_completed": 0, "chunks_inserted": 0}
+
+    # Marca plano como running
+    update_plan_state(plan_id, persona, "running")
+
+    # Contexto acumulado: começa com informações do plano
+    context: dict[str, Any] = {"persona": persona, "plan_id": plan_id, "goal": goal}
+    for src in plan.get("sources_received", []):
+        if src.get("source"):
+            context.setdefault("source", src["source"])
+        if src.get("type") == "audio_file" and src.get("source"):
+            context.setdefault("downloaded_file", src["source"])
+
+    steps_completed = 0
+    chunks_total = 0
+    i = 0
+
+    while i < len(remaining):
+        step_def = remaining[i]
+        tool_name = step_def.get("tool", "")
+        step_idx = step_def.get("step", i)
+        raw_args = dict(step_def.get("cli_args", {}))
+
+        # Injeta persona se ausente
+        raw_args.setdefault("persona", persona)
+
+        cli_args = _substitute_template_vars(raw_args, context)
+
+        label = step_def.get("title") or tool_name
+        progress_msg = f"[step {step_idx}] {label[:60]}"
+        log(progress_msg)
+        if progress_cb:
+            progress_cb(progress_msg)
+
+        if dry_run:
+            result: dict[str, Any] = {"status": "dry_run", "tool": tool_name}
+        else:
+            result = _run_tool(tool_name, cli_args, cfg)
+
+        step_status = "error" if _is_error(result) else "done"
+        update_plan_state(
+            plan_id, persona, "running",
+            step_index=step_idx, step_status=step_status,
+            execution_entry={
+                "event": f"step_{tool_name}",
+                "status": step_status,
+                "output": str(result)[:300],
+            },
+        )
+
+        _enrich_meta_context(context, tool_name, result)
+        chunks_total += result.get("chunks_inserted", 0)
+        steps_completed += 1
+
+        # --- Reflect loop ReAct ---
+        next_steps = remaining[i + 1:]
+        try:
+            reflect_out = reflect(result, next_steps, goal, mp_cfg, progress_cb=progress_cb)
+        except Exception as exc:
+            log(f"reflect falhou ({exc}), continuando")
+            reflect_out = {"action": "continue", "reasoning": str(exc), "new_steps": [], "question": ""}
+
+        action = reflect_out.get("action", "continue")
+        log(f"reflect → {action}: {reflect_out.get('reasoning', '')[:80]}")
+
+        if action == "ask":
+            question = reflect_out.get("question") or "Preciso de mais informações para continuar."
+            update_plan_state(plan_id, persona, "standby", pending_reason=question)
+            return {
+                "status": "standby",
+                "plan_id": plan_id,
+                "question": question,
+                "steps_completed": steps_completed,
+                "chunks_inserted": chunks_total,
+            }
+
+        if action == "done":
+            update_plan_state(plan_id, persona, "done")
+            return {
+                "status": "done",
+                "plan_id": plan_id,
+                "steps_completed": steps_completed,
+                "chunks_inserted": chunks_total,
+            }
+
+        if action == "inject":
+            new_steps = reflect_out.get("new_steps", [])
+            for j, ns in enumerate(new_steps):
+                ns["step"] = step_idx + 1 + j
+                ns.setdefault("status", "pending")
+                ns.setdefault("cli_args", {})
+            remaining = remaining[: i + 1] + new_steps + remaining[i + 1:]
+            log(f"reflect inject: {len(new_steps)} novos step(s) adicionados")
+
+        # continue → próximo step
+        i += 1
+
+    update_plan_state(plan_id, persona, "done")
+    return {
+        "status": "done",
+        "plan_id": plan_id,
+        "steps_completed": steps_completed,
+        "chunks_inserted": chunks_total,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -288,6 +477,7 @@ def parse_args() -> argparse.Namespace:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--plan", help="JSON do plano (output do planner)")
     group.add_argument("--batch-id", help="Batch ID (planner será chamado automaticamente)")
+    group.add_argument("--plan-id", help="ID de plano do meta_planner para execução com reflect loop")
     parser.add_argument("--item-index", type=int, default=0)
     parser.add_argument("--persona", required=True)
     parser.add_argument("--dry-run", action="store_true", help="Simula sem executar")
@@ -300,6 +490,18 @@ def main() -> None:
     cfg = load_config()
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+    # ---- Modo meta_planner: executa plano por plan_id ----
+    if args.plan_id:
+        result = execute_meta_plan(
+            plan_id=args.plan_id,
+            persona=args.persona,
+            cfg=cfg,
+            dry_run=args.dry_run,
+        )
+        emit(result)
+        return
+
     from tool_registry import get_catalog
     from planner import plan as do_plan, _default_pipeline
 

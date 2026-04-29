@@ -89,6 +89,28 @@ if not st.session_state.active_persona:
     if _proadi.exists():
         st.session_state.active_persona = "proadi-susi"
 
+# ---------------------------------------------------------------------------
+# Startup: carrega planos ativos do plan_store (não-done/error)
+# ---------------------------------------------------------------------------
+
+if not st.session_state.open_plans and st.session_state.active_persona:
+    try:
+        sys.path.insert(0, str(TOOLS_DIR))
+        from plan_store import list_plans as _list_plans
+        _active_states = {"planning", "running", "standby", "resuming"}
+        _loaded = _list_plans(st.session_state.active_persona)
+        _loaded_active = {
+            p["plan_id"]: p for p in _loaded
+            if p.get("state") in _active_states
+        }
+        if _loaded_active:
+            st.session_state.open_plans = _loaded_active
+            if not st.session_state.active_plan_id:
+                # Seleciona o plano mais recente automaticamente
+                st.session_state.active_plan_id = list(_loaded_active.keys())[-1]
+    except Exception:
+        pass  # plan_store ausente ou data/plans vazio — sem problema
+
 apply_theme(st.session_state.theme)
 
 # ---------------------------------------------------------------------------
@@ -1447,6 +1469,42 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
             _reply += "\n\n**Preciso de mais informações antes de começar:**\n"
             _reply += "\n".join(f"- {q}" for q in _clarifs)
         chat_add("assistant", _reply)
+
+        # Auto-executa se o plano tem steps e não precisa de clarificações
+        _plan_state = _new_plan.get("state", "")
+        if _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
+            _exec_persona = intent_persona or active_persona
+            with st.status(f"⚙️ Executando plano `{_new_plan_id}`...", expanded=True) as _exec_status:
+                def _exec_progress(msg: str) -> None:
+                    _exec_status.update(label=msg)
+                _exec_result = run_tool(
+                    str(TOOLS_DIR / "executor.py"),
+                    "--plan-id", _new_plan_id,
+                    "--persona", _exec_persona,
+                    timeout=300,
+                )
+            _exec_status_val = _exec_result.get("status", "")
+            if is_error(_exec_result):
+                chat_add("assistant", f"❌ Falha na execução do plano: {_exec_result['error']}")
+            elif _exec_status_val == "standby":
+                _q = _exec_result.get("question", "")
+                st.session_state.open_plans[_new_plan_id]["state"] = "standby"
+                st.session_state.open_plans[_new_plan_id]["pending_reason"] = _q
+                _n_done = _exec_result.get("steps_completed", 0)
+                chat_add(
+                    "assistant",
+                    f"⏸ **Plano pausado** após {_n_done} step(s).\n\n**Pergunta:** {_q}\n\n"
+                    f"Responda no chat ou envie os arquivos necessários para continuar.",
+                )
+            elif _exec_status_val == "done":
+                st.session_state.open_plans[_new_plan_id]["state"] = "done"
+                _n_steps = _exec_result.get("steps_completed", 0)
+                _n_chunks = _exec_result.get("chunks_inserted", 0)
+                _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
+                chat_add(
+                    "assistant",
+                    f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}.",
+                )
         st.rerun()
 
 # confirm / reject via LLM (sem pending ativo)

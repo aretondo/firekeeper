@@ -1148,6 +1148,31 @@ user_input
 - [ ] `source_classifier` para arquivos reais (upload via standby_uploader → salvar em temp dir → classificar)
 - [ ] Testes unitários para `source_classifier`, `plan_store`, `meta_planner`
 
+---
+
+## FASE 21 — Plan Execution Integration ✅ Concluída
+
+**Objetivo:** Conectar `meta_planner` com `executor` para que planos sejam automaticamente executados step-by-step com o loop ReAct (reflect após cada step).
+
+### Modificações
+
+#### `tools/executor.py`
+- [x] `_enrich_meta_context(context, tool_name, result)`: atualiza contexto acumulado com outputs de cada tool (batch_id, downloaded_file, md_file, raw_file, classified_sources, generated_tool_file)
+- [x] `execute_meta_plan(plan_id, persona, cfg, progress_cb, dry_run)`: executa plano do meta_planner com reflect loop ReAct
+  - Carrega plano via `plan_store.load_plan()`
+  - Filtra steps pendentes (não done/skipped)
+  - Marca plano como `running` via `plan_store.update_plan_state()`
+  - Por step: `_run_tool()` → `_enrich_meta_context()` → `meta_planner.reflect()`
+  - Reflect actions: `continue` (próximo step), `inject` (insere novos steps), `ask` → state=standby, `done` → state=done
+  - Persiste status de cada step via `update_plan_state(step_index=..., step_status=...)`
+  - Suporte a `dry_run=True` para simulação
+- [x] CLI: `--plan-id <id>` (novo modo, exclusivo de `--plan` e `--batch-id`)
+
+#### `app.py`
+- [x] **Startup plan loading**: ao iniciar, carrega planos ativos (não done/error) do `plan_store.list_plans()` para a persona ativa e popula `open_plans`; auto-seleciona o mais recente como `active_plan_id`
+- [x] **Auto-execução**: após `meta_planner.initial_plan()`, se `state=running` e sem `clarifications_needed`, chama `executor.py --plan-id` automaticamente via `run_tool()`
+- [x] **Resultado de execução**: exibe mensagem de conclusão, pausamento (standby + pergunta) ou erro; atualiza `open_plans[plan_id].state`
+
 - [x] Adicionar `_do_lobotomize(pending)` (chama lobotomizer `--confirm`)
 - [x] Adicionar `"_pending_lobotomize": None` em `_DEFAULTS`
 - [x] Handler `_pending_lobotomize` no topo (mesmo padrão de `_pending_ingest`)
