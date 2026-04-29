@@ -1070,6 +1070,84 @@ Usuário: "apaga a memória do Romano" / "esquece o que você guardou sobre X"
 - [x] Adicionar `lobotomize` ao `_validate_llm_result`
 
 #### app.py
+
+---
+
+## FASE 20 — Universal Agentic Pipeline ✅ Concluída
+
+**Objetivo:** Transformar o Firekeeper em um agente universal com planejamento automático, estado de planos persistido e suporte a fontes heterogêneas.
+
+### Arquitetura
+
+```
+user_input
+  → intent_parser (enriquecido: requires_plan, detected_sources, goal, entities)
+  → [se requires_plan=True] meta_planner.initial_plan() → plan_store.save_plan()
+  → executor.execute_plan() com reflect hook ReAct
+  → [se reflect → ask] plan.state = standby → aguarda input do usuário
+  → [user envia fontes] source_classifier → meta_planner.resume_plan()
+  → [se tool não existe] coder.generate_tool() → sandbox
+```
+
+### Novos arquivos criados
+
+#### `tools/source_classifier.py` ✅
+- Detecta tipo de cada fonte: pdf, audio_file, video_file, text_file, image, archive, youtube, soundcloud, youtube_playlist, soundcloud_playlist, webpage, context_note
+- Extrai URLs embutidas em texto livre
+- Gera `pipeline_hint[]` por tipo (ex: audio → transcriber+formatter+interpreter+ingestor)
+- `classify_sources(files, urls, text)` → `list[{type, source, pipeline_hint, ...}]`
+- CLI: `--files`, `--urls`, `--text`
+
+#### `tools/plan_store.py` ✅
+- CRUD de planos em `data/plans/<persona>/<plan_id>.yaml`
+- Estados: `planning | running | standby | resuming | done | error`
+- Funções: `save_plan()`, `load_plan()`, `list_plans()`, `update_plan_state()`, `delete_plan()`, `get_plan_history()`
+- CLI: `--action save|load|list|update|delete|history`
+
+#### `tools/coder.py` ✅
+- Gera sandbox tools via LLM (Plan-then-Code pattern)
+- Fase 1 (Spec): LLM planeja assinatura/algoritmo em JSON
+- Fase 2 (Code): LLM gera código seguindo GUIDELINES.md
+- Fase 3 (Validate): `ast.parse()` + verifica TOOL_META, `emit()`, sem subprocess/eval/exec
+- Salva em `tools/sandbox/<name>.py` com status `approved=False`
+- CLI: `--name`, `--description`, `--inputs`, `--outputs`, `--logic`
+
+#### `tools/meta_planner.py` ✅
+- Planejador universal Plan-and-Solve+ com reflect loop ReAct
+- `initial_plan(goal, persona, context, catalog, cfg)` → plano com steps e estado
+- `reflect(step_result, remaining, goal, cfg)` → `{action: continue|inject|ask|done}`
+- `resume_plan(plan_id, persona, sources, context_note, cfg)` → injeta steps de ingestão
+- Persiste planos via `plan_store.save_plan()`
+- CLI: `--goal --persona` (novo plano) | `--resume --plan-id --sources-json` (retomada)
+
+#### `tools/sandbox/GUIDELINES.md` ✅
+- Regras estritas para geração de sandbox tools pelo coder LLM
+- 1 arquivo = 1 função pública; TOOL_META obrigatório; argparse + JSON stdout; max 150 linhas
+
+### Modificações em arquivos existentes
+
+#### `tools/intent_parser.py` 🔄 Enriquecido
+- Novos campos em todo output: `goal`, `entities`, `context`, `constraints`, `requires_plan`, `plan_id_to_resume`, `detected_sources`
+- `requires_plan=True` para teach, search_web, summarize_memory, ask complexo (>40 palavras, múltiplos ?, ou com URLs)
+- `plan_id_to_resume` preenchido quando mensagem menciona um ID de plano explicitamente
+- `PLAN_RESUME_PATTERN` regex para detectar retomada de plano em standby
+
+#### `app.py` 🔄 UI Overhauled
+- Novos session_state: `use_planner`, `active_plan_id`, `open_plans{}`, `execution_panel_steps[]`, `standby_uploads[]`
+- Layout `st.columns([2, 1])`: chat à esquerda, painel de execução à direita
+- Seletor de contexto de plano (selectbox) no topo da coluna de chat
+- Banner de standby quando plano ativo está em estado `standby`
+- `st.file_uploader` condicional dentro do col_chat quando em standby
+- Roteamento: `requires_plan=True` → `meta_planner.initial_plan()`, standby → `meta_planner.resume_plan()`
+- Checkbox `use_planner` no painel direito para ligar/desligar meta_planner
+
+### TODO
+- [ ] Integrar `executor.execute_plan()` com reflect hook do meta_planner (atualmente apenas planos são criados, não executados automaticamente)
+- [ ] Implementar `coder.py` approval flow no app.py (mostrar código gerado antes de aprovar)
+- [ ] Persistência de `open_plans` entre sessões (carregar do `plan_store.list_plans()` no startup)
+- [ ] `source_classifier` para arquivos reais (upload via standby_uploader → salvar em temp dir → classificar)
+- [ ] Testes unitários para `source_classifier`, `plan_store`, `meta_planner`
+
 - [x] Adicionar `_do_lobotomize(pending)` (chama lobotomizer `--confirm`)
 - [x] Adicionar `"_pending_lobotomize": None` em `_DEFAULTS`
 - [x] Handler `_pending_lobotomize` no topo (mesmo padrão de `_pending_ingest`)

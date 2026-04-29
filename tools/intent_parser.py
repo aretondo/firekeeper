@@ -6,14 +6,29 @@ CLI actions:
 - --persona <name>    — (optional) active persona context
 
 Output contract:
-- Success: JSON in stdout with action: teach|ask|list|unknown
+- Success: JSON in stdout with enriched intent fields
 - Error: {"error": "...", "step": "intent_parser"}
 
 Actions:
-  teach:   {"action":"teach",   "persona":"romano", "url":"https://...", "note":"", "source":"llm|heuristic"}
-  ask:     {"action":"ask",     "persona":"romano", "question":"...",               "source":"llm|heuristic"}
-  list:    {"action":"list",    "persona":"romano",                                 "source":"llm|heuristic"}
-  unknown: {"action":"unknown", "raw_message":"...", "suggestion":"...",            "source":"llm|heuristic"}
+  teach:          {"action":"teach",          "persona":"...", "url":"...", "note":"", "source":"llm|heuristic", ...enriched}
+  ask:            {"action":"ask",            "persona":"...", "question":"...",       "source":"...", ...enriched}
+  list:           {"action":"list",           "persona":"...",                         "source":"...", ...enriched}
+  confirm:        {"action":"confirm", ...enriched}
+  reject:         {"action":"reject",  ...enriched}
+  create_persona: {"action":"create_persona", "name":"...", "description":"...",      "source":"...", ...enriched}
+  search_web:     {"action":"search_web",     "persona":"...", "query":"...",          "source":"...", ...enriched}
+  summarize_memory: {"action":"summarize_memory", ...enriched}
+  lobotomize:     {"action":"lobotomize",     "persona":"...", "query":"...",          "source":"...", ...enriched}
+  unknown:        {"action":"unknown",        "raw_message":"...", "suggestion":"...", "source":"...", ...enriched}
+
+Enriched fields added to every action (for meta_planner integration):
+  goal            : string summarising what user wants to accomplish
+  entities        : dict of extracted named entities
+  context         : additional context extracted from message
+  constraints     : list of constraint strings
+  requires_plan   : bool — True when the intent needs a multi-step plan
+  plan_id_to_resume : str | None — filled when user resumes a standby plan
+  detected_sources  : list[str] — URLs or file paths found in the message
 """
 
 from __future__ import annotations
@@ -32,6 +47,20 @@ from dotenv import load_dotenv
 STEP_NAME = "intent_parser"
 
 URL_PATTERN = re.compile(r"https?://\S+")
+
+# Detects when user is resuming a previously created plan
+PLAN_RESUME_PATTERN = re.compile(
+    r"\b(retoma[rr]?|continua[rr]?|resume|volta[rr]?|seguir?|prossegui[rr]?)\b.{0,40}"
+    r"\b(plano|tarefa|processo|pipeline)\b"
+    r"|\b(aqui\s+(?:est[aá]o?|segue[ms]?)|manda[nd]o|enviand[oa])\b.{0,60}"
+    r"\b(arquivos?|pdfs?|links?|fontes?|urls?)\b",
+    re.IGNORECASE,
+)
+
+# Actions that always require a multi-step plan
+_PLAN_REQUIRED_ACTIONS = {"teach", "search_web", "summarize_memory"}
+# Actions that never require a plan
+_PLAN_NOT_REQUIRED_ACTIONS = {"confirm", "reject", "list", "create_persona", "lobotomize"}
 
 TEACH_KEYWORDS = re.compile(
     r"\b(guarda|salva|adiciona|aprende|memoriza|ensina|registra|coloca na mem[oó]ria|adicione|aprenda)\b",
@@ -378,6 +407,73 @@ def llm_parse(message: str, persona_hint: str | None, cfg: AppConfig) -> dict[st
         return None
 
 
+def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> dict[str, Any]:
+    """Add enrichment fields required by meta_planner/app.py to every intent result.
+
+    These fields are always present in the output (never omitted), enabling
+    app.py to route to meta_planner without inspecting action-specific keys.
+    """
+    action = result.get("action", "unknown")
+    urls = URL_PATTERN.findall(message)
+
+    # goal: derive a concise description of what the user wants
+    if action == "teach":
+        goal = f"Ingerir e memorizar conteúdo para a persona {result.get('persona', '')}"
+    elif action == "ask":
+        goal = result.get("question", message)[:120]
+    elif action == "search_web":
+        goal = f"Pesquisar '{result.get('query', '')}' na web e memorizar para {result.get('persona', '')}"
+    elif action == "create_persona":
+        goal = f"Criar persona '{result.get('name', '')}'"
+    elif action == "summarize_memory":
+        goal = f"Resumir o que está na memória de {result.get('persona', '')} sobre {result.get('subject', '')}"
+    elif action == "lobotomize":
+        goal = f"Apagar memória de {result.get('persona', '')}"
+    elif action == "list":
+        goal = f"Listar memórias de {result.get('persona', '') or 'todas as personas'}"
+    else:
+        goal = message[:120]
+
+    # entities: structured key→value pairs from the result
+    entities: dict[str, Any] = {}
+    for key in ("persona", "url", "question", "query", "name", "subject"):
+        v = result.get(key)
+        if v:
+            entities[key] = v
+    if persona_hint and "persona" not in entities:
+        entities["persona"] = persona_hint
+
+    # requires_plan
+    if action in _PLAN_NOT_REQUIRED_ACTIONS:
+        requires_plan = False
+    elif action in _PLAN_REQUIRED_ACTIONS:
+        requires_plan = True
+    elif action == "ask":
+        # complex ask (contains multiple question marks, long, or has urls) → needs plan
+        requires_plan = (
+            message.count("?") > 1
+            or len(message.split()) > 40
+            or bool(urls)
+        )
+    else:
+        requires_plan = False
+
+    # plan_id_to_resume: detect if user is resuming a standby plan
+    plan_id_to_resume: str | None = None
+    plan_id_match = re.search(r"\b(\d{8}_\d{6})\b", message)
+    if plan_id_match and PLAN_RESUME_PATTERN.search(message):
+        plan_id_to_resume = plan_id_match.group(1)
+
+    result.setdefault("goal", goal)
+    result.setdefault("entities", entities)
+    result.setdefault("context", "")
+    result.setdefault("constraints", [])
+    result["requires_plan"] = requires_plan
+    result["plan_id_to_resume"] = plan_id_to_resume
+    result["detected_sources"] = urls
+    return result
+
+
 def parse_intent(
     message: str,
     persona_hint: str | None,
@@ -395,6 +491,7 @@ def parse_intent(
     if not result.get("persona") and persona_hint:
         result["persona"] = persona_hint
 
+    result = _enrich(result, message, persona_hint)
     return result
 
 

@@ -72,6 +72,12 @@ _DEFAULTS: dict = {
     "show_batches_modal": False,
     # Reprocess action disparado pelo modal de batches
     "_batch_reprocess": None,
+    # ---- Agentic pipeline (meta_planner) ----
+    "use_planner": True,          # liga/desliga meta_planner
+    "active_plan_id": None,       # plan_id atualmente selecionado
+    "open_plans": {},             # {plan_id: {name, state, persona, steps}}
+    "execution_panel_steps": [],  # steps para o painel direito
+    "standby_uploads": [],        # arquivos enviados enquanto plano em standby
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -1045,26 +1051,117 @@ if st.session_state.get("_batch_reprocess"):
     st.rerun()
 
 # ---------------------------------------------------------------------------
+# Layout principal: col_chat (esq) + col_exec (dir)
+# ---------------------------------------------------------------------------
+
+col_chat, col_exec = st.columns([2, 1])
+
+with col_exec:
+    st.subheader("📋 Execução")
+    _active_plan_id = st.session_state.get("active_plan_id")
+    _open_plans = st.session_state.get("open_plans", {})
+
+    if _active_plan_id and _active_plan_id in _open_plans:
+        _plan = _open_plans[_active_plan_id]
+        _state = _plan.get("state", "")
+        _state_icon = {"planning": "🧠", "running": "⚙️", "standby": "⏸", "resuming": "🔄",
+                       "done": "✅", "error": "❌"}.get(_state, "❓")
+        st.markdown(f"**{_state_icon} {_plan.get('goal', _active_plan_id)[:60]}**")
+        st.caption(f"ID: `{_active_plan_id}` · Estado: **{_state}**")
+        _steps = _plan.get("steps", [])
+        if _steps:
+            for _s in _steps:
+                _si = {"pending": "⏳", "done": "✅", "error": "❌",
+                       "running": "⚙️", "skipped": "⏭️"}.get(_s.get("status", "pending"), "⏳")
+                st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
+        else:
+            st.caption("_(sem steps ainda)_")
+    else:
+        _exec_steps = st.session_state.get("execution_panel_steps", [])
+        if _exec_steps:
+            for _s in _exec_steps:
+                _si = {"pending": "⏳", "done": "✅", "error": "❌", "running": "⚙️"}.get(
+                    _s.get("status", "pending"), "⏳")
+                st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
+        else:
+            st.caption("Nenhum plano ativo.")
+
+    # Botão ligar/desligar meta_planner
+    st.divider()
+    _use_planner = st.checkbox(
+        "🧠 Usar meta_planner",
+        value=st.session_state.get("use_planner", True),
+        help="Liga o planejamento automático para intents complexas",
+    )
+    if _use_planner != st.session_state.get("use_planner"):
+        st.session_state.use_planner = _use_planner
+        st.rerun()
+
+with col_chat:
+    # Seletor de contexto de plano
+    _open_plans = st.session_state.get("open_plans", {})
+    if _open_plans:
+        _plan_options = ["(Novo)"] + [
+            f"📋 {v.get('goal','')[:40]} [{v.get('state','')}]"
+            for k, v in _open_plans.items()
+        ]
+        _plan_ids = [None] + list(_open_plans.keys())
+        _cur_idx = 0
+        _cur_pid = st.session_state.get("active_plan_id")
+        if _cur_pid in _plan_ids:
+            _cur_idx = _plan_ids.index(_cur_pid)
+        _sel_idx = st.selectbox(
+            "Contexto",
+            options=range(len(_plan_options)),
+            format_func=lambda i: _plan_options[i],
+            index=_cur_idx,
+            label_visibility="collapsed",
+        )
+        if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
+            st.session_state.active_plan_id = _plan_ids[_sel_idx]
+            st.rerun()
+
+    # Standby banner: quando o plano ativo está em standby
+    _active_pid = st.session_state.get("active_plan_id")
+    _is_standby = False
+    if _active_pid and _active_pid in st.session_state.get("open_plans", {}):
+        _plan_state = st.session_state.open_plans[_active_pid].get("state", "")
+        if _plan_state == "standby":
+            _is_standby = True
+            _reason = st.session_state.open_plans[_active_pid].get("pending_reason", "")
+            st.warning(f"⏸ **Plano em espera** — {_reason or 'aguardando informações'}")
+            st.caption("Envie os arquivos/URLs necessários ou descreva no chat para retomar.")
+            _standby_files = st.file_uploader(
+                "📎 Arquivos para retomar o plano",
+                accept_multiple_files=True,
+                key="standby_uploader",
+                label_visibility="collapsed",
+            )
+            if _standby_files:
+                st.session_state.standby_uploads = [f for f in _standby_files]
+
+# ---------------------------------------------------------------------------
 # Área de chat principal
 # ---------------------------------------------------------------------------
 
-for idx, msg in enumerate(st.session_state.chat_history):
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["text"])
-        if msg.get("sources"):
-            with st.popover(f"📄 Ver {len(msg['sources'])} trecho(s) consultado(s)"):
-                for i, s in enumerate(msg["sources"], start=1):
-                    title = s.get("title") or s.get("source_url") or Path(s.get("file", "")).stem or f"Trecho {i}"
-                    st.markdown(f"**Trecho {i} — {title}**")
-                    txt = (s.get("text") or s.get("snippet") or "").strip()
-                    if txt:
-                        st.write(txt)
-                    if s.get("source_url"):
-                        st.markdown(f"[Abrir fonte]({s.get('source_url')})")
-                    if s.get("file"):
-                        rel = _os.path.relpath(s.get("file"), str(ROOT))
-                        st.markdown(f"Arquivo: `{rel}` — Persona: **{s.get('persona','')}**")
-                    st.divider()
+with col_chat:
+    for idx, msg in enumerate(st.session_state.chat_history):
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["text"])
+            if msg.get("sources"):
+                with st.popover(f"📄 Ver {len(msg['sources'])} trecho(s) consultado(s)"):
+                    for i, s in enumerate(msg["sources"], start=1):
+                        title = s.get("title") or s.get("source_url") or Path(s.get("file", "")).stem or f"Trecho {i}"
+                        st.markdown(f"**Trecho {i} — {title}**")
+                        txt = (s.get("text") or s.get("snippet") or "").strip()
+                        if txt:
+                            st.write(txt)
+                        if s.get("source_url"):
+                            st.markdown(f"[Abrir fonte]({s.get('source_url')})")
+                        if s.get("file"):
+                            rel = _os.path.relpath(s.get("file"), str(ROOT))
+                            st.markdown(f"Arquivo: `{rel}` — Persona: **{s.get('persona','')}**")
+                        st.divider()
 
 # ---------------------------------------------------------------------------
 # Ingest em tela cheia (executado fora de qualquer coluna — largura total)
@@ -1251,6 +1348,106 @@ action = intent.get("action", "unknown")
 intent_persona = (intent.get("persona") or "").strip() or active_persona
 url = (intent.get("url") or "").strip()
 question = (intent.get("question") or "").strip() or user_input
+
+# ---------------------------------------------------------------------------
+# Meta Planner routing — when intent requires a multi-step plan
+# ---------------------------------------------------------------------------
+
+_active_pid = st.session_state.get("active_plan_id")
+_is_standby_routing = (
+    _active_pid
+    and _active_pid in st.session_state.get("open_plans", {})
+    and st.session_state.open_plans[_active_pid].get("state") == "standby"
+)
+
+if _is_standby_routing:
+    # User sent message/files while plan is in standby → resume
+    _standby_files = st.session_state.get("standby_uploads", [])
+    _sources_for_resume = []
+    if _standby_files:
+        # Classify uploaded files
+        _cls_args = ["--files"] + [f.name for f in _standby_files]
+        _cls_result = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_cls_args, timeout=15)
+        _sources_for_resume = _cls_result.get("sources", [])
+    if user_input.strip():
+        # also extract urls embedded in the text
+        _ctx_args = ["--text", user_input]
+        _cls_text = run_tool(str(TOOLS_DIR / "source_classifier.py"), *_ctx_args, timeout=15)
+        _sources_for_resume += _cls_text.get("sources", [])
+
+    with st.spinner("🔄 Retomando plano..."):
+        _resume_result = run_tool(
+            str(TOOLS_DIR / "meta_planner.py"),
+            "--resume",
+            "--plan-id", _active_pid,
+            "--persona", intent_persona or active_persona,
+            "--sources-json", json.dumps(_sources_for_resume),
+            "--context-note", user_input,
+            timeout=90,
+        )
+    if is_error(_resume_result):
+        chat_add("assistant", f"❌ Erro ao retomar plano: {_resume_result['error']}")
+    else:
+        _resumed_plan = _resume_result.get("plan", {})
+        st.session_state.open_plans[_active_pid] = _resumed_plan
+        st.session_state.standby_uploads = []
+        _steps_preview = [s.get("title", s.get("tool", "?")) for s in _resumed_plan.get("steps", [])[:5]]
+        chat_add(
+            "assistant",
+            f"🔄 **Plano retomado!** Próximos steps:\n\n"
+            + "\n".join(f"- {t}" for t in _steps_preview)
+            + ("\n- ..." if len(_resumed_plan.get("steps", [])) > 5 else ""),
+        )
+    st.rerun()
+
+_requires_plan = intent.get("requires_plan", False)
+_plan_id_to_resume = intent.get("plan_id_to_resume")
+
+if _plan_id_to_resume and not _is_standby_routing:
+    # User explicitly mentioned a plan ID to resume → set active plan
+    if _plan_id_to_resume in st.session_state.get("open_plans", {}):
+        st.session_state.active_plan_id = _plan_id_to_resume
+    chat_add("assistant", f"📋 Plano `{_plan_id_to_resume}` selecionado como contexto ativo.")
+    st.rerun()
+
+if _requires_plan and st.session_state.get("use_planner", True) and not _is_standby_routing:
+    # Create a new plan via meta_planner
+    _goal = intent.get("goal") or user_input
+    _context_for_plan = {
+        "persona": intent_persona or active_persona,
+        "memory_context": st.session_state.get("memory_context", {}),
+        "entities": intent.get("entities", {}),
+        "constraints": intent.get("constraints", []),
+        "detected_sources": intent.get("detected_sources", []),
+    }
+    with st.spinner("🧠 Planejando..."):
+        _plan_result = run_tool(
+            str(TOOLS_DIR / "meta_planner.py"),
+            "--goal", _goal,
+            "--persona", intent_persona or active_persona,
+            "--context-json", json.dumps(_context_for_plan),
+            timeout=120,
+        )
+    if is_error(_plan_result):
+        chat_add("assistant", f"❌ Erro no planejador: {_plan_result['error']}")
+        st.rerun()
+    _new_plan = _plan_result.get("plan", {})
+    _new_plan_id = _plan_result.get("plan_id", "")
+    if _new_plan_id:
+        st.session_state.open_plans[_new_plan_id] = _new_plan
+        st.session_state.active_plan_id = _new_plan_id
+        _clarifs = _new_plan.get("clarifications_needed", [])
+        _steps_preview = [s.get("title", s.get("tool", "?")) for s in _new_plan.get("steps", [])[:5]]
+        _reply = f"🧠 **Plano criado:** `{_new_plan_id}`\n\n"
+        if _steps_preview:
+            _reply += "**Steps planejados:**\n" + "\n".join(f"- {t}" for t in _steps_preview)
+            if len(_new_plan.get("steps", [])) > 5:
+                _reply += "\n- ..."
+        if _clarifs:
+            _reply += "\n\n**Preciso de mais informações antes de começar:**\n"
+            _reply += "\n".join(f"- {q}" for q in _clarifs)
+        chat_add("assistant", _reply)
+        st.rerun()
 
 # confirm / reject via LLM (sem pending ativo)
 if action in {"confirm", "reject"}:
