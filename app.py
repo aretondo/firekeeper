@@ -956,6 +956,23 @@ with st.sidebar:
             index=default_idx,
             disabled=st.session_state.pipeline_running,
         )
+        # Atualiza planos quando a persona muda
+        if selected_persona != prev_persona:
+            st.session_state.active_persona = selected_persona
+            st.session_state.active_plan_id = None
+            st.session_state.open_plans = {}
+            try:
+                sys.path.insert(0, str(TOOLS_DIR))
+                from plan_store import list_plans as _lp
+                _active_states = {"planning", "running", "standby", "resuming"}
+                _plist = _lp(selected_persona)
+                _pactive = {p["plan_id"]: p for p in _plist if p.get("state") in _active_states}
+                st.session_state.open_plans = _pactive
+                if _pactive:
+                    st.session_state.active_plan_id = list(_pactive.keys())[-1]
+            except Exception:
+                pass
+            st.rerun()
         st.session_state.active_persona = selected_persona
 
     st.divider()
@@ -1089,7 +1106,50 @@ if st.session_state.get("_batch_reprocess"):
 col_chat, col_exec = st.columns([2, 1])
 
 with col_exec:
-    st.subheader("📋 Execução")
+    # Título com botão apagar plano
+    _hdr_col, _del_col = st.columns([5, 1])
+    with _hdr_col:
+        st.subheader("📋 Execução")
+    _active_plan_id = st.session_state.get("active_plan_id")
+    _open_plans = st.session_state.get("open_plans", {})
+    with _del_col:
+        if _active_plan_id and _active_plan_id in _open_plans:
+            if st.button("🗑", key="btn_delete_plan", help="Apagar este plano"):
+                # Remove do session_state e do plan_store (muda state para 'cancelled')
+                try:
+                    sys.path.insert(0, str(TOOLS_DIR))
+                    from plan_store import update_plan_state as _ups
+                    _ups(_active_plan_id, st.session_state.active_persona, "cancelled")
+                except Exception:
+                    pass
+                del st.session_state.open_plans[_active_plan_id]
+                st.session_state.active_plan_id = (
+                    list(st.session_state.open_plans.keys())[-1]
+                    if st.session_state.open_plans else None
+                )
+                st.rerun()
+
+    # Selectbox de planos — sempre visível
+    _open_plans = st.session_state.get("open_plans", {})
+    _plan_options = ["(Novo)"] + [
+        f"📋 {v.get('goal','')[:35]} [{v.get('state','')}]"
+        for k, v in _open_plans.items()
+    ]
+    _plan_ids = [None] + list(_open_plans.keys())
+    _cur_pid = st.session_state.get("active_plan_id")
+    _cur_idx = _plan_ids.index(_cur_pid) if _cur_pid in _plan_ids else 0
+    _sel_idx = st.selectbox(
+        "Plano ativo",
+        options=range(len(_plan_options)),
+        format_func=lambda i: _plan_options[i],
+        index=_cur_idx,
+        label_visibility="collapsed",
+        key="exec_plan_selector",
+    )
+    if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
+        st.session_state.active_plan_id = _plan_ids[_sel_idx]
+        st.rerun()
+
     _active_plan_id = st.session_state.get("active_plan_id")
     _open_plans = st.session_state.get("open_plans", {})
 
@@ -1130,29 +1190,6 @@ with col_exec:
         st.rerun()
 
 with col_chat:
-    # Seletor de contexto de plano
-    _open_plans = st.session_state.get("open_plans", {})
-    if _open_plans:
-        _plan_options = ["(Novo)"] + [
-            f"📋 {v.get('goal','')[:40]} [{v.get('state','')}]"
-            for k, v in _open_plans.items()
-        ]
-        _plan_ids = [None] + list(_open_plans.keys())
-        _cur_idx = 0
-        _cur_pid = st.session_state.get("active_plan_id")
-        if _cur_pid in _plan_ids:
-            _cur_idx = _plan_ids.index(_cur_pid)
-        _sel_idx = st.selectbox(
-            "Contexto",
-            options=range(len(_plan_options)),
-            format_func=lambda i: _plan_options[i],
-            index=_cur_idx,
-            label_visibility="collapsed",
-        )
-        if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
-            st.session_state.active_plan_id = _plan_ids[_sel_idx]
-            st.rerun()
-
     # Standby banner: quando o plano ativo está em standby
     _active_pid = st.session_state.get("active_plan_id")
     _is_standby = False
