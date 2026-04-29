@@ -75,6 +75,9 @@ def _load_meta_from_file(py_file: Path, is_sandbox: bool) -> dict[str, Any] | No
         meta.setdefault("sandbox", is_sandbox)
         meta.setdefault("file", str(py_file))
         return meta
+    except (SystemExit, KeyboardInterrupt):
+        # Módulo tem sys.exit() ou raise SystemExit no nível do módulo (ex: check_docid.py)
+        return None
     except Exception:
         return None
 

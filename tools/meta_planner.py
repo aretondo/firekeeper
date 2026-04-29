@@ -93,6 +93,7 @@ def _call_llm(messages: list[dict], cfg: dict[str, Any], max_tokens: int) -> str
         "model": cfg.get("ollama_model") or os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
         "messages": messages,
         "stream": False,
+        "format": "json",
         "options": {"temperature": 0.3, "num_predict": max_tokens},
     }
     data = json.dumps(payload).encode()
@@ -225,6 +226,7 @@ def initial_plan(
         ], cfg, MAX_TOKENS_PLAN)
         parsed = _extract_json(raw)
         if not parsed:
+            log(f"JSON invalido do LLM (initial_plan). Raw response:\n{raw[:2000]}")
             raise ValueError("LLM nao retornou JSON valido")
     except Exception as exc:
         log(f"LLM falhou ({exc}), usando plano minimo")
@@ -280,6 +282,7 @@ def reflect(
         ], cfg, MAX_TOKENS_REFLECT)
         parsed = _extract_json(raw)
         if not parsed:
+            log(f"JSON invalido do LLM (reflect). Raw response:\n{raw[:1000]}")
             raise ValueError("JSON invalido")
     except Exception as exc:
         log(f"reflect LLM falhou ({exc}), continuando")
