@@ -335,13 +335,14 @@ def _update_batch_tasks(meta: dict[str, Any], persona: str, cfg: dict[str, Any])
         log_stderr("batch_manager indisponível, pulando atualização de batch")
         return {"skipped": True, "reason": "batch_manager unavailable"}
 
-    # Prefer series_id from frontmatter (set by formatter.py)
-    batch_id: str = str(meta.get("series_id", "")).strip()
-    item_index: int | None = None
+    # Prioridade 1: batch_id e item_index explícitos passados pelo caller (sem heurística)
+    batch_id: str = cfg.get("_forced_batch_id", "") or str(meta.get("series_id", "")).strip()
+    item_index: int | None = cfg.get("_forced_item_index", None)
 
-    if batch_id:
-        # Try to find item index via downloaded_file or source_url match
+    if batch_id and item_index is None:
+        # Prioridade 2: slug do item — mais preciso que source_url para PDFs multi-item
         source_url = str(meta.get("source_url", ""))
+        doc_slug = str(meta.get("slug", "")).strip()
         try:
             batch_cfg = BatchConfig()
             from batch_manager import load_batch
@@ -349,16 +350,21 @@ def _update_batch_tasks(meta: dict[str, Any], persona: str, cfg: dict[str, Any])
             for item in batch.get("items", []):
                 if not isinstance(item, dict):
                     continue
-                item_url = str(item.get("url", ""))
                 item_slug = str(item.get("slug", ""))
-                title_slug = str(meta.get("title", "")).lower().replace(" ", "_")
-                if (source_url and item_url == source_url) or item_slug in title_slug:
+                item_url = str(item.get("url", ""))
+                # Match por slug exato (mais confiável para PDFs com mesma URL)
+                if doc_slug and item_slug and (doc_slug == item_slug or doc_slug in item_slug or item_slug in doc_slug):
+                    item_index = int(item.get("index", 0))
+                    break
+                # Match por source_url apenas se não houver múltiplos itens com mesma URL
+                urls = [str(i.get("url", "")) for i in batch.get("items", [])]
+                if source_url and item_url == source_url and urls.count(source_url) == 1:
                     item_index = int(item.get("index", 0))
                     break
         except Exception as exc:
             log_stderr(f"batch lookup falhou: {exc}")
 
-    # Fallback: scan batches by file_path stored in frontmatter
+    # Prioridade 3: scan por file_path de áudio
     if batch_id and item_index is None:
         file_path_str = str(meta.get("file_path", ""))
         if file_path_str:
@@ -407,10 +413,13 @@ def parse_args() -> argparse.Namespace:
         epilog="""
 Exemplos:
   python tools/ingestor.py --file data/markdown/romano/reuniao_232.md --collection romano
+  python tools/ingestor.py --file ... --collection romano --batch-id 20260428_152507 --item-index 3
 """,
     )
     parser.add_argument("--file", required=True, help="Caminho para o arquivo .md com frontmatter")
     parser.add_argument("--collection", required=True, help="Nome da collection ChromaDB")
+    parser.add_argument("--batch-id", default="", help="ID do batch (força atualização do manifest)")
+    parser.add_argument("--item-index", type=int, default=-1, help="Índice do item no batch (0-based)")
     return parser.parse_args()
 
 
@@ -420,6 +429,11 @@ def main() -> None:
     file_path = Path(args.file)
     if not file_path.is_absolute():
         file_path = cfg["root"] / file_path
+    # Injeta batch_id e item_index explícitos no cfg para override da heurística
+    if args.batch_id:
+        cfg["_forced_batch_id"] = args.batch_id
+    if args.item_index >= 0:
+        cfg["_forced_item_index"] = args.item_index
     result = ingest(file_path, args.collection, cfg)
     emit(result)
 

@@ -330,6 +330,7 @@ def process_specific_items(
         itp = run_tool(
             str(TOOLS_DIR / "interpreter.py"),
             "--file", md_file,
+            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
             timeout=600,
         )
         if is_error(itp):
@@ -339,6 +340,7 @@ def process_specific_items(
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", md_file, "--collection", persona,
+            "--batch-id", batch_id, "--item-index", str(idx),
             timeout=240,
         )
         if is_error(ing):
@@ -403,6 +405,7 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         itp = run_tool(
             str(TOOLS_DIR / "interpreter.py"),
             "--file", md_file,
+            "--batch-id", batch_id, "--item-index", str(idx), "--persona", persona,
             timeout=600,
         )
         if is_error(itp):
@@ -411,6 +414,7 @@ def process_batch_items(batch_id: str, persona: str, pipeline_status) -> dict:
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", md_file, "--collection", persona,
+            "--batch-id", batch_id, "--item-index", str(idx),
             timeout=240,
         )
         if is_error(ing):
@@ -468,15 +472,17 @@ def resume_pipeline(batch_id: str, item: dict, persona: str) -> None:
         itp = run_tool(
             str(TOOLS_DIR / "interpreter.py"),
             "--file", fmt.get("file", ""),
+            "--batch-id", batch_id, "--item-index", str(item_index), "--persona", persona,
             timeout=600,
         )
         if is_error(itp):
             st.warning(f"⚠️ Interpretação falhou: {itp.get('error', '?')} — indexando só o original")
 
-        status.update(label="�🧩 Indexando...")
+        status.update(label="🧩 Indexando...")
         ing = run_tool(
             str(TOOLS_DIR / "ingestor.py"),
             "--file", fmt.get("file", ""), "--collection", persona,
+            "--batch-id", batch_id, "--item-index", str(item_index),
             timeout=240,
         )
         if is_error(ing):

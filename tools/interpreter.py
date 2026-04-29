@@ -268,13 +268,15 @@ def _update_batch_task(batch_id: str, item_index: int, persona: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Interpreter: rewrite content in 3rd person narrative")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--file", help="Caminho direto ao arquivo .md")
-    group.add_argument("--batch-id", help="ID do batch")
+    parser.add_argument("--file", default="", help="Caminho direto ao arquivo .md")
+    parser.add_argument("--batch-id", default="", help="ID do batch (para resolver arquivo e atualizar manifest)")
     parser.add_argument("--item-index", type=int, default=0)
     parser.add_argument("--persona", default="")
     parser.add_argument("--force", action="store_true", help="Re-interpreta mesmo se já interpretado")
     args = parser.parse_args()
+
+    if not args.file and not args.batch_id:
+        emit_error("Forneça --file ou --batch-id.")
 
     cfg = load_config()
 
@@ -285,10 +287,12 @@ def main() -> None:
             file_path = cfg["root"] / file_path
         if not file_path.exists():
             emit_error(f"Arquivo não encontrado: {file_path}")
-        batch_id = None
-    else:
+        batch_id = args.batch_id or None
+    elif args.batch_id:
         file_path = _resolve_file_from_batch(args.batch_id, args.item_index, args.persona, cfg)
         batch_id = args.batch_id
+    else:
+        emit_error("Forneça --file ou --batch-id.")
 
     log(f"arquivo: {file_path}")
 
