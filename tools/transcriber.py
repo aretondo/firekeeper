@@ -34,9 +34,20 @@ STEP_NAME = "transcriber"
 
 TOOL_META = {
     "name": "transcriber",
-    "description": "Transcreve arquivos de áudio locais para texto usando Whisper via Ollama.",
-    "applicable_when": ["source_type=audio_file", "source_type=audio", "tasks.download=done"],
-    "inputs": {"input": "caminho do arquivo de áudio (.mp3/.wav)", "persona": "nome da persona"},
+    "description": (
+        "Transcreve arquivos de áudio locais (mp3, wav, m4a, ogg, flac) para texto usando Whisper. "
+        "Use este tool para converter qualquer áudio local em texto. Não precisa de URL — "
+        "recebe o caminho do arquivo diretamente. É A ferramenta certa para processar mp3 locais."
+    ),
+    "applicable_when": [
+        "source_type=audio_file",
+        "source_type=audio",
+        "source_type=mp3",
+        "local_files=True",
+        "tasks.download=done",
+        "tasks.upload=done",
+    ],
+    "inputs": {"input": "caminho do arquivo de áudio (.mp3/.wav/.m4a etc)", "persona": "nome da persona"},
     "outputs": {"raw_file": "caminho do arquivo de transcrição .txt"},
     "cli_template": "transcriber.py --input {downloaded_file} --persona {persona}",
     "produces_task": "transcribe",

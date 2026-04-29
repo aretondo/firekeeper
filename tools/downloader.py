@@ -67,8 +67,11 @@ STEP_NAME = "downloader"
 
 TOOL_META = {
     "name": "downloader",
-    "description": "Baixa áudios/vídeos de URLs (YouTube, SoundCloud, etc.) e cria um batch manifest. Suporta playlists e URLs únicas.",
-    "applicable_when": ["source_type=url", "source_type=audio"],
+    "description": (
+        "Baixa áudios/vídeos de URLs remotas (YouTube, SoundCloud, etc.) e cria um batch manifest. "
+        "Use APENAS quando há uma URL. Para arquivos locais (mp3, pdf, etc.), use uploader."
+    ),
+    "applicable_when": ["source_type=url", "source_type=youtube", "source_type=soundcloud", "url is not empty"],
     "inputs": {"url": "URL da mídia ou playlist", "persona": "nome da persona"},
     "outputs": {"batch_id": "ID do batch criado", "downloaded_file": "caminho do arquivo de áudio"},
     "cli_template": "downloader.py --url {url} --persona {persona}",

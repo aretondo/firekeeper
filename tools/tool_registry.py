@@ -21,6 +21,7 @@ Uso como módulo:
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
 import os
@@ -45,8 +46,42 @@ PIPELINE_TOOLS = {
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _extract_tool_meta_ast(py_file: Path) -> dict[str, Any] | None:
+    """Extrai TOOL_META do arquivo fonte via AST sem executar o módulo.
+
+    Funciona mesmo quando o módulo tem dependências não instaladas.
+    Suporta apenas literais (str, int, bool, list, dict) — suficiente para TOOL_META.
+    Retorna None se não encontrado OU se o arquivo não puder ser parseado.
+    Retorna o sentinel _NO_TOOL_META se o arquivo foi parseado mas não tem TOOL_META
+    (para evitar exec_module desnecessário).
+    """
+    try:
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(py_file))
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "TOOL_META":
+                        found = True
+                        try:
+                            return ast.literal_eval(node.value)
+                        except Exception:
+                            # Expressão dinâmica — deixa exec_module tentar
+                            return None
+        if found is False:
+            # Arquivo parseado com sucesso mas sem TOOL_META → sentinela
+            return _NO_TOOL_META
+    except Exception:
+        pass
+    return None
+
+
+_NO_TOOL_META: dict = {}  # sentinela: arquivo sem TOOL_META (não deve tentar exec_module)
+
+
 def _load_meta_from_file(py_file: Path, is_sandbox: bool) -> dict[str, Any] | None:
-    """Importa o arquivo e extrai TOOL_META, ou tenta ler tool_meta.json ao lado."""
+    """Extrai TOOL_META de um arquivo de tool, tentando três estratégias em ordem."""
     # Tentativa 1: json ao lado (sandbox tools simples)
     json_meta = py_file.with_name("tool_meta.json")
     if not json_meta.exists():
@@ -61,7 +96,18 @@ def _load_meta_from_file(py_file: Path, is_sandbox: bool) -> dict[str, Any] | No
         except Exception:
             pass
 
-    # Tentativa 2: importar módulo e ler TOOL_META
+    # Tentativa 2: AST — lê TOOL_META do fonte sem executar o módulo (sem side effects)
+    ast_result = _extract_tool_meta_ast(py_file)
+    if ast_result is _NO_TOOL_META:
+        # Arquivo parseado mas sem TOOL_META — não vale exec_module
+        return None
+    if ast_result and isinstance(ast_result, dict):
+        meta = dict(ast_result)
+        meta.setdefault("sandbox", is_sandbox)
+        meta.setdefault("file", str(py_file))
+        return meta
+
+    # Tentativa 3: importar e executar o módulo (para TOOL_META com expressões dinâmicas)
     try:
         spec = importlib.util.spec_from_file_location(py_file.stem, py_file)
         if spec is None or spec.loader is None:
@@ -76,7 +122,6 @@ def _load_meta_from_file(py_file: Path, is_sandbox: bool) -> dict[str, Any] | No
         meta.setdefault("file", str(py_file))
         return meta
     except (SystemExit, KeyboardInterrupt):
-        # Módulo tem sys.exit() ou raise SystemExit no nível do módulo (ex: check_docid.py)
         return None
     except Exception:
         return None

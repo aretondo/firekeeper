@@ -142,7 +142,17 @@ Seu trabalho:
 2. Verificar quais informacoes estao disponiveis (memoria, fontes, context)
 3. Identificar o que falta e se deve perguntar ao usuario
 4. Montar um plano detalhado com steps ordenados e dependencias claras
-5. Pensar como um humano: ser curioso, verificar pressupostos, evitar suposicoes
+5. NUNCA criar uma tool com coder se ja existe uma tool equivalente no catalogo
+
+REGRAS DE SELECAO DE TOOLS:
+- Arquivos locais (mp3, wav, pdf, txt) sem URL → SEMPRE use "uploader" primeiro, depois "transcriber" (para audio) ou "formatter" (para texto/pdf)
+- URLs (YouTube, SoundCloud, web) → use "downloader" primeiro
+- Para transcrever qualquer audio (mp3, wav, m4a, ogg) → use "transcriber" (ja existe, NAO use coder para isso)
+- Para formatar texto bruto em markdown → use "formatter"
+- Para indexar no ChromaDB → use "ingestor"
+- Use "coder" APENAS se nenhuma tool do catalogo resolve o problema
+- Pipeline tipico para audio local: uploader → transcriber → formatter → interpreter → ingestor
+- Pipeline tipico para URL de audio: downloader → transcriber → formatter → interpreter → ingestor
 
 Retorne SOMENTE um JSON valido neste formato:
 {
@@ -163,11 +173,12 @@ Retorne SOMENTE um JSON valido neste formato:
   ]
 }
 
-- Se precisar de informacao do usuario antes de comecar: state="standby", clarifications_needed nao vazio
+- Se precisar de informacao do usuario antes de comecar (ex: nao sabe os arquivos): state="standby", clarifications_needed nao vazio
 - Se puder comecar imediatamente: state="running", clarifications_needed=[]
-- Se a tool necessaria nao existir no catalogo: inclua um step com tool="coder" para gerar a tool primeiro
+- Use tool="coder" SOMENTE se a tool necessaria realmente nao existir no catalogo
 - Seja especifico nos cli_args usando os campos disponiveis no context
 """
+
 
 _REFLECT_SYSTEM = """\
 Voce e um agente ReAct (Reason-Act-Observe). Apos a execucao de um step,
