@@ -317,6 +317,7 @@ def _sanitize_planned_steps(
     """Limpa steps inválidos do LLM para evitar erros no executor."""
     banned = {"meta_planner", "planner", "intent_parser", "tool_registry"}
     ingest_tools = {"uploader", "downloader", "transcriber", "formatter", "ingestor"}
+    atelie_blocked = ingest_tools | {"playlist_extractor"}
 
     cleaned: list[dict[str, Any]] = []
     for s in steps or []:
@@ -326,6 +327,8 @@ def _sanitize_planned_steps(
         if tool not in allowed_tools and tool != "context_note":
             continue
         if room == "sala_de_debates" and tool in ingest_tools:
+            continue
+        if room == "atelie" and tool in atelie_blocked:
             continue
         s2 = dict(s)
         s2["tool"] = tool
@@ -340,6 +343,19 @@ def _sanitize_planned_steps(
             "description": "Analisar tema do debate com base na memória e, se necessário, web",
             "cli_args": {"persona": persona, "question": goal},
             "produces": "debate_synthesis",
+            "depends_on": [],
+            "status": "pending",
+        }]
+
+    # Fallback seguro para ateliê sem step executável
+    if not cleaned and room == "atelie":
+        cleaned = [{
+            "step": 0,
+            "title": "Rascunhar conteúdo no Ateliê",
+            "tool": "reasoner",
+            "description": "Gerar conteúdo com base na memória da persona sem ingestão",
+            "cli_args": {"persona": persona, "question": goal},
+            "produces": "content_draft",
             "depends_on": [],
             "status": "pending",
         }]
@@ -412,6 +428,40 @@ def _merge_default_pipeline_with_planned(
         step.setdefault("depends_on", [])
 
     return merged
+
+
+def _is_atelier_generation_goal(goal: str) -> bool:
+    g = (goal or "").lower()
+    return any(k in g for k in [
+        "palestra", "aula", "roteiro", "outline", "script", "post", "artigo",
+        "resumo", "esboço", "esboco", "texto", "apresentação", "apresentacao",
+        "gerar", "criar", "escrever", "refinar", "melhorar",
+    ])
+
+
+def _build_atelier_default_steps(goal: str, persona: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "step": 0,
+            "title": "Registrar objetivo criativo",
+            "tool": "context_note",
+            "description": "Armazena o briefing da criação para orientar a resposta",
+            "cli_args": {"text": goal},
+            "produces": "context_note",
+            "depends_on": [],
+            "status": "pending",
+        },
+        {
+            "step": 1,
+            "title": "Gerar conteúdo no Ateliê",
+            "tool": "reasoner",
+            "description": "Produz conteúdo baseado na memória da persona e no briefing",
+            "cli_args": {"persona": persona, "question": goal},
+            "produces": "content_draft",
+            "depends_on": [0],
+            "status": "pending",
+        },
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +643,19 @@ def initial_plan(
             "metadata": metadata,
             "created": datetime.now().isoformat(),
         }
+
+    # Guard rail: no Ateliê, para pedidos de criação/refino de conteúdo,
+    # aplica pipe padrão sem ingestão (pode ser complementada pelo planner).
+    if room == "atelie" and _is_atelier_generation_goal(goal):
+        default_steps = _build_atelier_default_steps(goal, persona)
+        context = dict(context)
+        context["default_pipeline"] = default_steps
+        context["default_pipeline_name"] = "atelier_content_generation"
+        context["default_pipeline_reason"] = (
+            "Pedido criativo no Ateliê; usar pipe-base de geração sem ingestão."
+        )
+        context_block = json.dumps(context, ensure_ascii=False, indent=2)
+        log("pipe-base do ateliê aplicada para geração de conteúdo")
 
     # Guard rail: em Sala de Aula, para URL de mídia ou arquivo de áudio/vídeo,
     # forçamos pipeline default completo para evitar planos incompletos.
@@ -803,7 +866,7 @@ def resume_plan(
             "interpreter":       {"file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0", "persona": persona},
             "ingestor":          {"file": "{md_file}", "collection": persona, "batch_id": "{batch_id}"},
             "downloader":        {"url": source_path, "persona": persona},
-            "source_classifier": {"source": source_path, "persona": persona},
+            "source_classifier": {"text": source_path},
         }
         return m.get(tool_name, {"source": source_path, "persona": persona})
 

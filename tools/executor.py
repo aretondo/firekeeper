@@ -110,7 +110,7 @@ _TOOL_VALID_ARGS: dict[str, set[str]] = {
     "interpreter":       {"file", "batch_id", "item_index", "persona"},
     "ingestor":          {"file", "collection", "batch_id", "item_index"},
     "downloader":        {"url", "persona"},
-    "source_classifier": {"files", "urls", "text", "persona"},
+    "source_classifier": {"files", "urls", "text"},
     "debate_builder":    {
         "mode", "plan_id", "topic", "question", "questions_json", "personas_json", "allow_web", "persona", "speaker", "angle",
         "other_persona", "previous_text", "output_key", "round_a_text", "round_b_text",

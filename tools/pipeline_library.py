@@ -35,6 +35,18 @@ PIPELINE_COLLECTION: dict[str, dict[str, object]] = {
         "source_types": ["webpage"],
         "tools": ["downloader", "formatter", "interpreter", "ingestor"],
     },
+    "atelier_content_generation": {
+        "label": "Atelier content generation",
+        "description": "Create content from persona memory/context without ingestion.",
+        "source_types": ["atelie_goal"],
+        "tools": ["reasoner"],
+    },
+    "atelier_content_refinement": {
+        "label": "Atelier content refinement",
+        "description": "Refine, expand, or rewrite drafted content using persona reasoning.",
+        "source_types": ["atelie_refine_goal"],
+        "tools": ["reasoner"],
+    },
 }
 
 SOURCE_TYPE_TO_PIPELINE = {
