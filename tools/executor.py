@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -222,7 +223,7 @@ def _substitute_template_vars(
 
 def _is_atelier_talk_goal_text(goal: str) -> bool:
     g = (goal or "").lower()
-    has_talk = any(k in g for k in ["palestra", "aula", "topicos", "tópicos", "3 tópicos", "3 topicos"])
+    has_talk = any(k in g for k in ["palestra", "aula", "plano de aula", "topicos", "tópicos", "3 tópicos", "3 topicos"])
     return has_talk
 
 
@@ -232,9 +233,57 @@ def _requires_final_reasoner_guard(plan: dict[str, Any]) -> bool:
     default_pipe = str(metadata.get("default_pipeline_name", ""))
     if room != "atelie":
         return False
-    if default_pipe == "atelier_talk_from_memory":
+    if default_pipe in {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory"}:
         return True
     return _is_atelier_talk_goal_text(str(plan.get("goal", "")))
+
+
+def _extract_lesson_days(goal: str, default: int = 7) -> int:
+    m = re.search(r"\b(\d{1,2})\s*dias?\b", (goal or "").lower())
+    if not m:
+        return default
+    return max(1, min(int(m.group(1)), 30))
+
+
+def _extract_goal_subject(goal: str) -> str:
+    g = (goal or "").strip()
+    m = re.search(r"\bsobre\s+(.+)$", g, flags=re.IGNORECASE)
+    if not m:
+        return ""
+    subject = m.group(1).strip().rstrip(".?!")
+    return subject[:180]
+
+
+def _build_next_pipeline_suggestions(plan: dict[str, Any], context: dict[str, Any]) -> list[dict[str, str]]:
+    metadata = plan.get("metadata", {}) or {}
+    room = str(metadata.get("room", ""))
+    if room != "atelie":
+        return []
+
+    goal = str(plan.get("goal", "")).strip()
+    subject = _extract_goal_subject(goal)
+    days = _extract_lesson_days(goal, default=7)
+    lesson_days = days if days != 7 else 7
+
+    if subject:
+        lesson_command = f"quero gerar um plano de aula de {lesson_days} dias sobre {subject}"
+    else:
+        lesson_command = f"quero gerar um plano de aula de {lesson_days} dias com base na memória"
+
+    return [
+        {
+            "id": "lesson_plan",
+            "label": f"Gerar plano de aula de {lesson_days} dias",
+            "command": lesson_command,
+            "type": "prompt",
+        },
+        {
+            "id": "save_learning",
+            "label": "Guardar como aprendizado",
+            "command": "guardar como aprendizado",
+            "type": "save_learning",
+        },
+    ]
 
 
 def _has_final_reasoner_completed(all_steps: list[dict[str, Any]], steps_run: list[dict[str, Any]]) -> bool:
@@ -571,6 +620,7 @@ def execute_meta_plan(
 
     goal = plan.get("goal", "")
     all_steps = plan.get("steps", [])
+    next_pipeline_suggestions = _build_next_pipeline_suggestions(plan, context={})
 
     # Filtra steps ainda pendentes
     remaining = [s for s in all_steps if s.get("status") not in {"done", "skipped"}]
@@ -585,7 +635,15 @@ def execute_meta_plan(
                 "sources": [],
             }
         update_plan_state(plan_id, persona, "done")
-        return {"status": "done", "plan_id": plan_id, "steps_completed": 0, "chunks_inserted": 0, "answer": "", "sources": []}
+        return {
+            "status": "done",
+            "plan_id": plan_id,
+            "steps_completed": 0,
+            "chunks_inserted": 0,
+            "answer": "",
+            "sources": [],
+            "next_pipeline_suggestions": next_pipeline_suggestions,
+        }
 
     # Marca plano como running
     update_plan_state(plan_id, persona, "running")
@@ -902,6 +960,7 @@ def execute_meta_plan(
                 "memory_profile_text": context.get("memory_profile_text", ""),
                 "memory_categories": context.get("memory_categories", []),
                 "auto_remediation_audit": auto_remediation_audit,
+                "next_pipeline_suggestions": next_pipeline_suggestions,
             }
 
         if action == "inject":
@@ -956,6 +1015,7 @@ def execute_meta_plan(
         "memory_profile_text": context.get("memory_profile_text", ""),
         "memory_categories": context.get("memory_categories", []),
         "auto_remediation_audit": auto_remediation_audit,
+        "next_pipeline_suggestions": next_pipeline_suggestions,
     }
 
 

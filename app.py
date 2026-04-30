@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
@@ -81,6 +82,9 @@ _DEFAULTS: dict = {
     "execution_panel_steps": [],  # steps para o painel direito
     "last_tools_trace": [],       # rastro das tools executadas (última execução)
     "last_tools_trace_plan_id": "",
+    "last_generated_answer": "",
+    "last_generated_goal": "",
+    "post_pipeline_suggestions": [],
     "standby_uploads": [],        # arquivos enviados enquanto plano em standby
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
@@ -849,6 +853,67 @@ def _do_lobotomize(pending: dict) -> None:
             f"🗑️ Memória{scope_msg} de **{persona}** apagada: "
             f"**{n_docs}** documento(s) e **{n_chunks}** fragmento(s) removido(s).",
         )
+
+
+def _slugify(text: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", (text or "").strip().lower())
+    return s.strip("_") or "aprendizado"
+
+
+def _save_generated_answer_as_learning(persona: str) -> dict:
+    answer = (st.session_state.get("last_generated_answer") or "").strip()
+    goal = (st.session_state.get("last_generated_goal") or "").strip()
+    if not answer:
+        return {"error": "Não há conteúdo gerado recente para salvar."}
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    short_goal = goal[:80] if goal else "conteudo_gerado"
+    title = f"Aprendizado gerado no Atelier - {short_goal}".strip(" -")
+    fname = f"generated_learning_{ts}_{_slugify(short_goal)[:24]}.md"
+    out_dir = DATA_DIR / "markdown" / persona
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / fname
+
+    frontmatter = [
+        "---",
+        f"title: \"{title.replace('\\\"', '')}\"",
+        "tags:",
+        "  - aprendizado",
+        "  - atelier",
+        "source: atelier_generated",
+        f"date_ingested: \"{datetime.now().isoformat()}\"",
+        "---",
+        "",
+    ]
+    out_file.write_text("\n".join(frontmatter) + answer + "\n", encoding="utf-8")
+
+    result = run_tool(
+        str(TOOLS_DIR / "ingestor.py"),
+        "--file", str(out_file),
+        "--collection", persona,
+        timeout=240,
+    )
+    if is_error(result):
+        return result
+    result["file"] = str(out_file)
+    return result
+
+
+def _publish_next_pipeline_suggestions(exec_result: dict, goal_hint: str = "") -> None:
+    suggestions = exec_result.get("next_pipeline_suggestions", []) or []
+    if not suggestions:
+        st.session_state.post_pipeline_suggestions = []
+        return
+
+    st.session_state.post_pipeline_suggestions = suggestions
+    if goal_hint:
+        st.session_state.last_generated_goal = goal_hint
+
+    lines = ["🔁 **Próximo passo sugerido:**"]
+    for i, s in enumerate(suggestions, start=1):
+        lines.append(f"{i}. {s.get('label', 'Opção')} — digite `opção {i}`")
+    lines.append("Se preferir, escreva direto: `quero gerar um plano de aula de 5 dias ...`.")
+    chat_add("assistant", "\n".join(lines))
 
 
 # ---------------------------------------------------------------------------
@@ -1761,11 +1826,44 @@ if st.session_state.pending_action:
         st.session_state.pending_action = None
         chat_add("assistant", "ℹ️ Cancelei a ação anterior. Processando novo comando...")
 
+# Sugestões pós-pipeline (ex.: opção 1 / opção 2)
+_suggestions = st.session_state.get("post_pipeline_suggestions", []) or []
+_active_pid_pre = st.session_state.get("active_plan_id")
+_has_standby_pre = (
+    _active_pid_pre
+    and _active_pid_pre in st.session_state.get("open_plans", {})
+    and st.session_state.open_plans[_active_pid_pre].get("state") in {"standby", "resuming"}
+)
+_intent_input = user_input
+if _suggestions and not _has_standby_pre:
+    _m_opt = re.search(r"\b(?:op(?:ç|c)ão|option)\s*(\d{1,2})\b", user_input.strip().lower())
+    if _m_opt:
+        _idx = int(_m_opt.group(1)) - 1
+        if 0 <= _idx < len(_suggestions):
+            _selected = _suggestions[_idx]
+            _stype = str(_selected.get("type", "prompt")).strip()
+            if _stype == "save_learning":
+                _save = _save_generated_answer_as_learning(active_persona)
+                if is_error(_save):
+                    chat_add("assistant", f"❌ Falha ao guardar aprendizado: {_save['error']}")
+                else:
+                    _chunks = int(_save.get("chunks_inserted", 0) or 0)
+                    _file = str(_save.get("file", ""))
+                    chat_add(
+                        "assistant",
+                        f"✅ Aprendizado guardado na memória de **{active_persona}** ({_chunks} chunk(s)).\n\nArquivo: `{_file}`",
+                    )
+                    st.session_state.post_pipeline_suggestions = []
+                st.rerun()
+            _intent_input = str(_selected.get("command", "")).strip() or user_input
+            chat_add("assistant", f"🎯 Aplicando sugestão {_idx + 1}: {_selected.get('label', 'opção')}")
+            st.session_state.post_pipeline_suggestions = []
+
 # Interpreta intenção via intent_parser
 with st.spinner("Interpretando..."):
     intent = run_tool(
         str(TOOLS_DIR / "intent_parser.py"),
-        "--message", user_input,
+        "--message", _intent_input,
         *(["--persona", active_persona] if active_persona else []),
         timeout=60,
     )
@@ -1782,7 +1880,7 @@ if st.session_state.pop("stop_requested", False):
 action = intent.get("action", "unknown")
 intent_persona = (intent.get("persona") or "").strip() or active_persona
 url = (intent.get("url") or "").strip()
-question = (intent.get("question") or "").strip() or user_input
+question = (intent.get("question") or "").strip() or _intent_input
 
 # Verifica standby antes de qualquer filtro de ambiente
 _active_pid = st.session_state.get("active_plan_id")
@@ -1963,6 +2061,9 @@ if _is_standby_routing:
             # For Ateliê queries (reasoner), display answer + sources instead of chunks
             _answer = (_res_exec_result.get("answer") or "").strip()
             _sources = _res_exec_result.get("sources", [])
+                if _answer:
+                    st.session_state.last_generated_answer = _answer
+                    st.session_state.last_generated_goal = _exec_plan.get("goal", "")
             _mem_categories = _res_exec_result.get("memory_categories", []) or []
             if _mem_categories:
                 _cat_lines = ["📚 **Panorama da memória (categorias):**"]
@@ -1986,6 +2087,7 @@ if _is_standby_routing:
                     "assistant",
                     _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}." + _debate_msg,
                 )
+                _publish_next_pipeline_suggestions(_res_exec_result, goal_hint=_exec_plan.get("goal", ""))
             _publish_execution_trace_in_chat(_res_exec_result)
             if _debate_file:
                 _publish_debate_in_chat(_debate_file)
@@ -2127,6 +2229,9 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     _debate_msg += f"\n\n**Síntese:** {_debate_preview}"
                 _answer = (_exec_result.get("answer") or "").strip()
                 _sources = _exec_result.get("sources", [])
+                if _answer:
+                    st.session_state.last_generated_answer = _answer
+                    st.session_state.last_generated_goal = _new_plan.get("goal", "")
                 _mem_categories = _exec_result.get("memory_categories", []) or []
                 if _mem_categories:
                     _cat_lines = ["📚 **Panorama da memória (categorias):**"]
@@ -2148,6 +2253,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                         "assistant",
                         f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}." + _debate_msg,
                     )
+                _publish_next_pipeline_suggestions(_exec_result, goal_hint=_new_plan.get("goal", ""))
                 _publish_execution_trace_in_chat(_exec_result)
                 if _debate_file:
                     _publish_debate_in_chat(_debate_file)

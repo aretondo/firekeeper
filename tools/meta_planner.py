@@ -436,13 +436,31 @@ def _is_atelier_generation_goal(goal: str) -> bool:
     return any(k in g for k in [
         "palestra", "aula", "roteiro", "outline", "script", "post", "artigo",
         "resumo", "esboço", "esboco", "texto", "apresentação", "apresentacao",
+        "plano de aula", "plano semanal", "plano de estudos",
         "gerar", "criar", "escrever", "refinar", "melhorar",
     ])
 
 
+def _extract_lesson_days(goal: str, default: int = 7) -> int:
+    g = (goal or "").lower()
+    m = re.search(r"\b(\d{1,2})\s*dias?\b", g)
+    if not m:
+        return default
+    days = int(m.group(1))
+    return max(1, min(days, 30))
+
+
+def _is_atelier_lesson_plan_goal(goal: str) -> bool:
+    g = (goal or "").lower()
+    has_plan = any(k in g for k in ["plano de aula", "plano semanal", "plano de estudos", "cronograma"])
+    has_days = bool(re.search(r"\b\d{1,2}\s*dias?\b", g))
+    has_memory = any(k in g for k in ["memória", "memoria", "na sua memória", "na memoria", "boa nova"])
+    return has_plan and (has_days or has_memory)
+
+
 def _is_atelier_talk_goal(goal: str) -> bool:
     g = (goal or "").lower()
-    has_talk = any(k in g for k in ["palestra", "aula", "3 tópicos", "3 topicos", "tópicos", "topicos"])
+    has_talk = any(k in g for k in ["palestra", "3 tópicos", "3 topicos", "tópicos", "topicos"])
     has_memory = any(k in g for k in ["memória", "memoria", "boa nova", "na sua memória", "na memoria"])
     return has_talk and has_memory
 
@@ -543,10 +561,49 @@ def _build_atelier_talk_steps(goal: str, persona: str) -> list[dict[str, Any]]:
     ]
 
 
+def _build_atelier_lesson_plan_steps(goal: str, persona: str) -> list[dict[str, Any]]:
+    q = ""
+    g = (goal or "").lower()
+    if "sobre " in g:
+        q = (goal.split("sobre", 1)[1] or "").strip()
+    days = _extract_lesson_days(goal, default=7)
+    return [
+        {
+            "step": 0,
+            "title": f"Mapear memória para plano de {days} dia(s)",
+            "tool": "memory_profile",
+            "description": "Levanta categorias e exemplos para estruturar o plano de aula em dias",
+            "cli_args": {"persona": persona, "query": q},
+            "produces": "memory_profile",
+            "depends_on": [],
+            "status": "pending",
+        },
+        {
+            "step": 1,
+            "title": f"Gerar plano de aula de {days} dia(s)",
+            "tool": "reasoner",
+            "description": "Cria um plano diário com objetivos, conteúdo e prática para cada dia",
+            "cli_args": {
+                "persona": persona,
+                "question": (
+                    f"Com base no perfil da memória abaixo, gere um plano de aula de {days} dias, "
+                    "com objetivo do dia, conteúdo-chave, atividade prática e oração/aplicação por dia: "
+                    "{memory_profile_prompt}. Pedido do usuário: " + goal
+                ),
+            },
+            "produces": "content_draft",
+            "depends_on": [0],
+            "status": "pending",
+        },
+    ]
+
+
 def _build_steps_for_named_pipeline(pipeline_name: str, goal: str, persona: str) -> list[dict[str, Any]]:
     """Build non-ingest steps from a known pipeline name."""
     if pipeline_name == "atelier_talk_from_memory":
         return _build_atelier_talk_steps(goal, persona)
+    if pipeline_name == "atelier_lesson_plan_from_memory":
+        return _build_atelier_lesson_plan_steps(goal, persona)
     if pipeline_name == "atelier_memory_overview":
         return _build_atelier_memory_overview_steps(goal, persona)
     if pipeline_name in {"atelier_content_generation", "atelier_content_refinement"}:
@@ -558,12 +615,14 @@ def _pipeline_options_for_room(room: str, goal: str) -> list[dict[str, str]]:
     """Return likely pipeline options for human selection when planner is uncertain."""
     options: list[str]
     if room == "atelie":
-        if _is_atelier_talk_goal(goal):
-            options = ["atelier_talk_from_memory", "atelier_content_generation", "atelier_memory_overview"]
+        if _is_atelier_lesson_plan_goal(goal):
+            options = ["atelier_lesson_plan_from_memory", "atelier_talk_from_memory", "atelier_content_generation", "atelier_memory_overview"]
+        elif _is_atelier_talk_goal(goal):
+            options = ["atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_content_generation", "atelier_memory_overview"]
         elif _is_memory_overview_goal(goal):
-            options = ["atelier_memory_overview", "atelier_content_generation", "atelier_talk_from_memory"]
+            options = ["atelier_memory_overview", "atelier_content_generation", "atelier_talk_from_memory", "atelier_lesson_plan_from_memory"]
         else:
-            options = ["atelier_content_generation", "atelier_talk_from_memory", "atelier_memory_overview"]
+            options = ["atelier_content_generation", "atelier_lesson_plan_from_memory", "atelier_talk_from_memory", "atelier_memory_overview"]
     elif room == "sala_de_aula":
         options = ["local_media_ingest", "media_url_ingest", "local_document_ingest", "webpage_ingest"]
     else:
@@ -608,7 +667,7 @@ def _estimate_planning_confidence(
     clarifications_needed: list[str],
 ) -> tuple[str, str]:
     """Estimate confidence for routing/plan quality using deterministic rules."""
-    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_memory_overview"} and len(steps) >= 2:
+    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"} and len(steps) >= 2:
         return "high", "canonical_pipeline_match"
 
     if not steps:
@@ -832,6 +891,20 @@ def initial_plan(
         context_block = json.dumps(context, ensure_ascii=False, indent=2)
         log("pipe-base de palestra no ateliê aplicada")
 
+    # Guard rail: no Ateliê, para pedido de plano de aula em N dias,
+    # aplica pipe específica de perfil + reasoner com estrutura dia a dia.
+    elif room == "atelie" and _is_atelier_lesson_plan_goal(goal):
+        default_steps = _build_atelier_lesson_plan_steps(goal, persona)
+        default_pipeline_name = "atelier_lesson_plan_from_memory"
+        context = dict(context)
+        context["default_pipeline"] = default_steps
+        context["default_pipeline_name"] = default_pipeline_name
+        context["default_pipeline_reason"] = (
+            "Pedido de plano de aula no Ateliê; usar pipe-base de perfil de memória + reasoner com cronograma diário."
+        )
+        context_block = json.dumps(context, ensure_ascii=False, indent=2)
+        log("pipe-base de plano de aula no ateliê aplicada")
+
     # Guard rail: no Ateliê, para pedidos de criação/refino de conteúdo,
     # aplica pipe padrão sem ingestão (pode ser complementada pelo planner).
     elif room == "atelie" and _is_atelier_generation_goal(goal):
@@ -910,7 +983,7 @@ def initial_plan(
     _clarifs = parsed.get("clarifications_needed", [])
 
     # Quando já temos pipe canônica forte para o objetivo, não pausar por clarificação genérica.
-    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_memory_overview"} and steps and _clarifs:
+    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"} and steps and _clarifs:
         log("clarificações ignoradas: pipe canônica forte disponível")
         _clarifs = []
 

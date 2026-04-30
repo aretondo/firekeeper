@@ -53,6 +53,12 @@ PIPELINE_COLLECTION: dict[str, dict[str, object]] = {
         "source_types": ["atelie_talk_goal"],
         "tools": ["memory_profile", "reasoner"],
     },
+    "atelier_lesson_plan_from_memory": {
+        "label": "Atelier lesson plan from memory",
+        "description": "Generate a day-by-day lesson plan using persona memory profile then reasoner synthesis.",
+        "source_types": ["atelie_lesson_plan_goal"],
+        "tools": ["memory_profile", "reasoner"],
+    },
     "atelier_content_refinement": {
         "label": "Atelier content refinement",
         "description": "Refine, expand, or rewrite drafted content using persona reasoning.",
