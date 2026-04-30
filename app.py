@@ -80,15 +80,21 @@ _DEFAULTS: dict = {
     "standby_uploads": [],        # arquivos enviados enquanto plano em standby
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
+    "debate_personas": [],          # personas selecionadas para debate
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
-# Default persona: prefer proadi-susi when no persona has been chosen yet
+# Default persona: carrega do disco se não foi escolhida ainda
 if not st.session_state.active_persona:
+    _last_persona_file = ROOT / "data" / ".last_persona"
     _proadi = ROOT / "personas" / "proadi-susi.md"
-    if _proadi.exists():
+    if _last_persona_file.exists():
+        _saved = _last_persona_file.read_text(encoding="utf-8").strip()
+        if _saved and (ROOT / "personas" / f"{_saved}.md").exists():
+            st.session_state.active_persona = _saved
+    elif _proadi.exists():
         st.session_state.active_persona = "proadi-susi"
 
 # ---------------------------------------------------------------------------
@@ -976,6 +982,12 @@ with st.sidebar:
             st.session_state.active_persona = selected_persona
             st.session_state.active_plan_id = None
             st.session_state.open_plans = {}
+            st.session_state.chat_history = []  # limpa chat ao trocar persona
+            # Persiste a seleção em disco
+            try:
+                (ROOT / "data" / ".last_persona").write_text(selected_persona, encoding="utf-8")
+            except Exception:
+                pass
             try:
                 sys.path.insert(0, str(TOOLS_DIR))
                 from plan_store import list_plans as _lp
@@ -990,6 +1002,11 @@ with st.sidebar:
             except Exception:
                 pass
             st.rerun()
+        # Persiste sempre (em caso de primeiro load)
+        try:
+            (ROOT / "data" / ".last_persona").write_text(selected_persona, encoding="utf-8")
+        except Exception:
+            pass
         st.session_state.active_persona = selected_persona
 
     st.divider()
@@ -1044,8 +1061,21 @@ with st.sidebar:
     )
     if _sel_room != _cur_room:
         st.session_state.active_room = _sel_room
+        st.session_state.chat_history = []  # limpa chat ao trocar de sala
         st.rerun()
     st.caption(_ROOMS[_sel_room][1])
+
+    # Seletor de personas para debate (apenas na Sala de Debates)
+    if _sel_room == "sala_de_debates" and persona_names:
+        _debate_personas = st.session_state.get("debate_personas", [])
+        _debate_sel = st.multiselect(
+            "👥 Personas no debate",
+            options=persona_names,
+            default=[p for p in _debate_personas if p in persona_names] or
+                    ([persona_names[0]] if persona_names else []),
+            key="debate_personas_selector",
+        )
+        st.session_state["debate_personas"] = _debate_sel
 
     st.divider()
 
@@ -1173,7 +1203,14 @@ with col_exec:
     ]
     _plan_ids = [None] + list(_open_plans.keys())
     _cur_pid = st.session_state.get("active_plan_id")
+    # Se um novo plano acabou de ser criado, força a seleção dele
+    _force_pid = st.session_state.pop("_new_plan_select", None)
+    if _force_pid and _force_pid in _plan_ids:
+        _cur_pid = _force_pid
+        st.session_state.active_plan_id = _force_pid
     _cur_idx = _plan_ids.index(_cur_pid) if _cur_pid in _plan_ids else 0
+    # Injeta diretamente o índice no widget para forçar seleção
+    st.session_state["exec_plan_selector"] = _cur_idx
     _sel_idx = st.selectbox(
         "Plano ativo",
         options=range(len(_plan_options)),
@@ -1184,6 +1221,7 @@ with col_exec:
     )
     if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
         st.session_state.active_plan_id = _plan_ids[_sel_idx]
+        st.session_state.chat_history = []  # limpa chat ao trocar de plano
         st.rerun()
 
     _active_plan_id = st.session_state.get("active_plan_id")
@@ -1458,40 +1496,52 @@ intent_persona = (intent.get("persona") or "").strip() or active_persona
 url = (intent.get("url") or "").strip()
 question = (intent.get("question") or "").strip() or user_input
 
-# ---------------------------------------------------------------------------
-# Filtro de ambiente: restringe ações conforme o ambiente ativo
-# ---------------------------------------------------------------------------
-_active_room = st.session_state.get("active_room", "sala_de_aula")
-
-_INGEST_ACTIONS = {"teach"}          # ações que envolvem ingestão de dados
-_CREATE_ACTIONS = {"search_web", "chat", "create", "coder"}  # ações de criação/assistência
-
-if _active_room == "sala_de_aula" and action not in _INGEST_ACTIONS and action != "unknown":
-    # Sala de aula: apenas ingestão
-    chat_add("assistant", (
-        f"🎓 **Sala de Aula** — aqui só treino/ingestão de dados para a persona.\n\n"
-        f"Sua mensagem parece ser de `{action}`. Mude para **Ateliê** ou **Sala de Debates** para esse tipo de ação."
-    ))
-    st.rerun()
-
-if _active_room == "atelie" and action in _INGEST_ACTIONS:
-    # Ateliê: sem ingestão
-    chat_add("assistant", (
-        "🎨 **Ateliê** — aqui não há ingestão de dados.\n\n"
-        "Para treinar a persona com novos arquivos, vá para a **Sala de Aula**."
-    ))
-    st.rerun()
-
-# ---------------------------------------------------------------------------
-# Meta Planner routing — when intent requires a multi-step plan
-# ---------------------------------------------------------------------------
-
+# Verifica standby antes de qualquer filtro de ambiente
 _active_pid = st.session_state.get("active_plan_id")
 _is_standby_routing = (
     _active_pid
     and _active_pid in st.session_state.get("open_plans", {})
     and st.session_state.open_plans[_active_pid].get("state") in {"standby", "resuming"}
 )
+
+# ---------------------------------------------------------------------------
+# Filtro e routing por ambiente
+# ---------------------------------------------------------------------------
+_active_room = st.session_state.get("active_room", "sala_de_aula")
+
+_INGEST_ACTIONS = {"teach"}
+
+# Sala de Aula: bloqueia ações que NÃO sejam ingestão E que tenham URL/arquivo real
+# (permite "unknown" e requests sem fontes passarem — serão redirecionados pelo planner)
+_has_real_sources = bool(url) or bool(intent.get("detected_sources", []))
+
+if _active_room == "sala_de_aula" and action not in _INGEST_ACTIONS and action != "unknown" and _has_real_sources:
+    chat_add("assistant", (
+        f"🎓 **Sala de Aula** — aqui só treino/ingestão de dados para a persona.\n\n"
+        f"Mude para **Ateliê** ou **Sala de Debates** para esse tipo de ação."
+    ))
+    st.rerun()
+
+# Ateliê: bloqueia ingestão APENAS se houver arquivos/URLs reais para ingerir
+if _active_room == "atelie" and action in _INGEST_ACTIONS and _has_real_sources:
+    chat_add("assistant", (
+        "🎨 **Ateliê** — aqui não há ingestão de dados.\n\n"
+        "Para treinar a persona com novos arquivos, vá para a **Sala de Aula**."
+    ))
+    st.rerun()
+
+# Sala de Debates: qualquer mensagem vai para o planner como objetivo de debate
+if _active_room == "sala_de_debates" and not _is_standby_routing:
+    _debate_personas = st.session_state.get("debate_personas", [active_persona])
+    _debate_goal = (
+        f"Debate entre personas [{', '.join(_debate_personas)}] sobre: {user_input}"
+    )
+    intent["requires_plan"] = True
+    intent["goal"] = _debate_goal
+
+# ---------------------------------------------------------------------------
+# Meta Planner routing — when intent requires a multi-step plan
+# ---------------------------------------------------------------------------
 
 if _is_standby_routing:
     _active_plan_state = st.session_state.open_plans[_active_pid].get("state", "standby")
@@ -1628,7 +1678,8 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
     if _new_plan_id:
         st.session_state.open_plans[_new_plan_id] = _new_plan
         st.session_state.active_plan_id = _new_plan_id
-        # Força o selectbox a re-renderizar com o novo plano selecionado
+        # Sinaliza ao selectbox para se auto-selecionar no próximo render
+        st.session_state["_new_plan_select"] = _new_plan_id
         st.session_state.pop("exec_plan_selector", None)
         _clarifs = _new_plan.get("clarifications_needed", [])
         _steps_preview = [s.get("title", s.get("tool", "?")) for s in _new_plan.get("steps", [])[:5]]
