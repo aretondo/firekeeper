@@ -31,6 +31,13 @@ from typing import Any, Callable
 
 from dotenv import load_dotenv
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pipeline_library import (
+    build_ingest_steps_for_pipeline,
+    infer_pipeline_name_from_source,
+    pipeline_collection_as_prompt_block,
+)
+
 STEP_NAME = "meta_planner"
 
 TOOL_META = {
@@ -345,6 +352,68 @@ def _sanitize_planned_steps(
     return cleaned
 
 
+def _extract_candidate_sources(goal: str, context: dict[str, Any]) -> list[str]:
+    """Extrai possíveis fontes do goal/context para decidir pipeline default."""
+    found: list[str] = []
+
+    for s in (context.get("detected_sources") or []):
+        if isinstance(s, str) and s.strip() and s not in found:
+            found.append(s.strip())
+
+    for key in ("url", "source", "file", "path"):
+        val = (context.get(key) or "") if isinstance(context, dict) else ""
+        if isinstance(val, str) and val.strip() and val.strip() not in found:
+            found.append(val.strip())
+
+    for u in re.findall(r"https?://\S+", goal or ""):
+        u = u.strip().rstrip(").,;]\"")
+        if u and u not in found:
+            found.append(u)
+
+    return found
+
+
+def _merge_default_pipeline_with_planned(
+    default_steps: list[dict[str, Any]],
+    planned_steps: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Mescla pipe default com customizações do planner sem perder o núcleo obrigatório."""
+    if not default_steps:
+        return planned_steps
+
+    core_order = [s.get("tool", "") for s in default_steps]
+    core_set = set(core_order)
+
+    replacements: dict[str, dict[str, Any]] = {}
+    prefix_extra: list[dict[str, Any]] = []
+    suffix_extra: list[dict[str, Any]] = []
+    seen_core = False
+
+    for step in planned_steps or []:
+        tool = step.get("tool", "")
+        if tool in core_set:
+            replacements.setdefault(tool, step)
+            seen_core = True
+        else:
+            if seen_core:
+                suffix_extra.append(step)
+            else:
+                prefix_extra.append(step)
+
+    merged: list[dict[str, Any]] = []
+    merged.extend(prefix_extra)
+    for default_step in default_steps:
+        merged.append(dict(replacements.get(default_step.get("tool", ""), default_step)))
+    merged.extend(suffix_extra)
+
+    for i, step in enumerate(merged):
+        step["step"] = i
+        step.setdefault("status", "pending")
+        step.setdefault("depends_on", [])
+
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
@@ -368,6 +437,10 @@ REGRAS DE SELECAO DE TOOLS:
 - Use "coder" APENAS se nenhuma tool do catalogo resolve o problema
 - Pipeline tipico para audio local: uploader → transcriber → formatter → interpreter → ingestor
 - Pipeline tipico para URL de audio: downloader → transcriber → formatter → interpreter → ingestor
+- Se o context trouxer uma pipeline default/base, trate-a como esqueleto obrigatorio: voce pode complementar ou editar detalhes dos steps, mas nao deve remover steps essenciais de ingestao sem motivo tecnico claro
+
+Colecao de pipelines canonicas do sistema:
+{pipeline_collection}
 
 Retorne SOMENTE um JSON valido neste formato:
 {
@@ -452,9 +525,11 @@ def initial_plan(
     from tool_registry import catalog_as_prompt_block
 
     catalog_block = catalog_as_prompt_block(catalog) if catalog else "(nenhuma tool disponivel)"
+    pipeline_block = pipeline_collection_as_prompt_block()
     catalog_tools = {_normalize_tool_name(str(t.get("name", ""))) for t in catalog}
     room = str(context.get("room", ""))
     context_block = json.dumps(context, ensure_ascii=False, indent=2)
+    default_steps: list[dict[str, Any]] = []
 
     # Debate: gera fluxo estruturado e pergunta pelas questões no início se faltarem.
     if room == "sala_de_debates":
@@ -519,10 +594,30 @@ def initial_plan(
             "created": datetime.now().isoformat(),
         }
 
+    # Guard rail: em Sala de Aula, para URL de mídia ou arquivo de áudio/vídeo,
+    # forçamos pipeline default completo para evitar planos incompletos.
+    if room == "sala_de_aula":
+        candidates = _extract_candidate_sources(goal, context)
+        media_sources = [s for s in candidates if infer_pipeline_name_from_source(s) in {"media_url_ingest", "local_media_ingest"}]
+        if media_sources:
+            src = media_sources[0]
+            pipeline_name = infer_pipeline_name_from_source(src)
+            if pipeline_name:
+                default_steps = build_ingest_steps_for_pipeline(pipeline_name, src, persona, start_step=0)
+            context = dict(context)
+            context["default_pipeline"] = default_steps
+            context["default_pipeline_name"] = pipeline_name
+            context["default_pipeline_reason"] = (
+                "Fonte de mídia detectada em Sala de Aula; usar pipe-base de ingestão completa."
+            )
+            context_block = json.dumps(context, ensure_ascii=False, indent=2)
+            log(f"pipe-base de ingestao aplicada para fonte de mídia: {src[:120]}")
+
     user_msg = (
         f"## Objetivo\n{goal}\n\n"
         f"## Persona ativa\n{persona}\n\n"
         f"## Contexto disponivel\n{context_block}\n\n"
+        f"## Colecao de pipelines canonicas\n{pipeline_block}\n\n"
         f"## Ferramentas disponiveis\n{catalog_block}\n\n"
         "Monte o plano de execucao. Raciocine antes de decidir."
     )
@@ -554,6 +649,9 @@ def initial_plan(
         goal=goal,
         persona=persona,
     )
+    if default_steps:
+        steps = _merge_default_pipeline_with_planned(default_steps, steps)
+        log(f"pipe-base mesclada com planner: {len(default_steps)} step(s) base, {len(steps)} no total")
 
     _state = parsed.get("state", "running")
     _clarifs = parsed.get("clarifications_needed", [])
@@ -572,7 +670,7 @@ def initial_plan(
         "goal": goal,
         "persona": persona,
         "state": _state,
-        "reasoning": parsed.get("reasoning", ""),
+        "reasoning": parsed.get("reasoning", "") or context.get("default_pipeline_reason", ""),
         "clarifications_needed": _clarifs,
         "steps": steps,
         "created": datetime.now().isoformat(),

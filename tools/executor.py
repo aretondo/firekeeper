@@ -218,6 +218,45 @@ def _substitute_template_vars(
     return result
 
 
+def _resolve_downloaded_file_from_batch(cfg: dict[str, Any], persona: str, batch_id: str) -> str:
+    """Tenta descobrir downloaded_file no batch manifest (primeiro item done com arquivo)."""
+    if not cfg or not persona or not batch_id:
+        return ""
+    try:
+        from batch_manager import AppConfig as _BatchCfg, load_batch as _load_batch
+
+        batch = _load_batch(batch_id, persona, _BatchCfg())
+        for item in batch.get("items", []):
+            tasks = item.get("tasks", {}) or {}
+            downloaded = (item.get("downloaded_file") or "").strip()
+            if downloaded and tasks.get("download") == "done":
+                return downloaded
+    except Exception as exc:
+        log(f"não foi possível resolver downloaded_file via batch_manager: {exc}")
+    return ""
+
+
+def _resolve_downloaded_file_from_result(result: dict[str, Any], cfg: dict[str, Any], persona: str) -> str:
+    """Resolve downloaded_file priorizando resultado da tool e depois o batch salvo."""
+    direct = (result.get("downloaded_file") or "").strip()
+    if direct:
+        return direct
+
+    file_top = (result.get("file") or "").strip()
+    if file_top:
+        return file_top
+
+    for item in (result.get("processed_items") or []):
+        file_item = (item.get("file") or "").strip()
+        if file_item and item.get("status") == "done":
+            return file_item
+
+    batch_id = (result.get("batch_id") or "").strip()
+    if batch_id:
+        return _resolve_downloaded_file_from_batch(cfg, persona, batch_id)
+    return ""
+
+
 def _extract_step_telemetry(tool_name: str, result: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """Extrai metadados técnicos de execução para exibir no app."""
     tools_used: list[str] = []
@@ -371,28 +410,12 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
     if tool_name in {"downloader", "uploader"}:
         if result.get("batch_id"):
             context["batch_id"] = result["batch_id"]
-        if result.get("downloaded_file"):
-            context["downloaded_file"] = result["downloaded_file"]
-        elif tool_name == "uploader" and result.get("batch_id") and cfg:
-            # uploader não retorna downloaded_file diretamente — lê do batch manifest
-            try:
-                import json as _json
-                _root = cfg["root"]
-                _persona = context.get("persona", "")
-                _bid = result["batch_id"]
-                _batch_files = list((_root / "data" / "batches" / _persona).glob(f"batch_{_bid}*.md"))
-                if _batch_files:
-                    _text = _batch_files[0].read_text(encoding="utf-8")
-                    # Procura por linha com downloaded_file no YAML do batch
-                    for _line in _text.splitlines():
-                        if "downloaded_file:" in _line:
-                            _val = _line.split("downloaded_file:", 1)[1].strip().strip("'\"")
-                            if _val:
-                                context["downloaded_file"] = _val
-                                log(f"uploader → downloaded_file={_val[:80]}")
-                                break
-            except Exception as _exc:
-                log(f"não foi possível ler downloaded_file do batch: {_exc}")
+        if cfg:
+            _persona = context.get("persona", "")
+            _downloaded = _resolve_downloaded_file_from_result(result, cfg, _persona)
+            if _downloaded:
+                context["downloaded_file"] = _downloaded
+                log(f"{tool_name} → downloaded_file={_downloaded[:120]}")
     elif tool_name == "transcriber":
         if result.get("batch_id"):
             context["batch_id"] = result["batch_id"]

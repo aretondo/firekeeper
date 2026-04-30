@@ -19,6 +19,9 @@ import argparse, json, re, sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).parent))
+from pipeline_library import get_pipeline_hint
+
 STEP_NAME = "source_classifier"
 
 TOOL_META = {
@@ -56,18 +59,18 @@ _EXT_MAP: dict[str, str] = {
 }
 
 _PIPELINE_HINT: dict[str, list[str]] = {
-    "pdf":                  ["uploader", "formatter", "interpreter", "ingestor"],
-    "audio_file":           ["uploader", "transcriber", "formatter", "interpreter", "ingestor"],
-    "video_file":           ["uploader", "transcriber", "formatter", "interpreter", "ingestor"],
-    "text_file":            ["uploader", "formatter", "interpreter", "ingestor"],
+    "pdf":                  get_pipeline_hint("pdf"),
+    "audio_file":           get_pipeline_hint("audio_file"),
+    "video_file":           get_pipeline_hint("video_file"),
+    "text_file":            get_pipeline_hint("text_file"),
     "image":                ["vision_extractor", "formatter", "ingestor"],
     "archive":              ["extract_zip", "__reclassify__"],
-    "youtube":              ["downloader", "transcriber", "formatter", "interpreter", "ingestor"],
-    "soundcloud":           ["downloader", "transcriber", "formatter", "interpreter", "ingestor"],
-    "youtube_playlist":     ["playlist_extractor", "downloader", "transcriber", "formatter", "interpreter", "ingestor"],
-    "soundcloud_playlist":  ["playlist_extractor", "downloader", "transcriber", "formatter", "interpreter", "ingestor"],
-    "webpage":              ["downloader", "formatter", "interpreter", "ingestor"],
-    "spreadsheet":          ["uploader", "formatter", "interpreter", "ingestor"],
+    "youtube":              get_pipeline_hint("youtube"),
+    "soundcloud":           get_pipeline_hint("soundcloud"),
+    "youtube_playlist":     get_pipeline_hint("youtube_playlist"),
+    "soundcloud_playlist":  get_pipeline_hint("soundcloud_playlist"),
+    "webpage":              get_pipeline_hint("webpage"),
+    "spreadsheet":          get_pipeline_hint("spreadsheet"),
     "context_note":         [],
 }
 
