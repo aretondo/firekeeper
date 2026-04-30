@@ -79,6 +79,8 @@ _DEFAULTS: dict = {
     "active_plan_id": None,       # plan_id atualmente selecionado
     "open_plans": {},             # {plan_id: {name, state, persona, steps}}
     "execution_panel_steps": [],  # steps para o painel direito
+    "last_tools_trace": [],       # rastro das tools executadas (última execução)
+    "last_tools_trace_plan_id": "",
     "standby_uploads": [],        # arquivos enviados enquanto plano em standby
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
@@ -184,6 +186,67 @@ def _publish_debate_in_chat(path_str: str) -> None:
         meta={
             "collapsible_markdown": content,
             "collapsible_label": "Expandir debate completo",
+        },
+    )
+
+
+def _build_tools_trace_markdown(steps_run: list[dict], status: str = "") -> str:
+    if not steps_run:
+        return ""
+
+    lines: list[str] = []
+    if status:
+        lines.append(f"Status da execução: **{status}**")
+        lines.append("")
+
+    tools_flat: list[str] = []
+    models_flat: list[str] = []
+    for step in steps_run:
+        for t in (step.get("tools_used") or []):
+            if t not in tools_flat:
+                tools_flat.append(t)
+        m = (step.get("model") or "").strip()
+        if m and m not in models_flat:
+            models_flat.append(m)
+
+    if tools_flat:
+        lines.append("**Tools usadas no fluxo:**")
+        lines.extend([f"- {t}" for t in tools_flat])
+        lines.append("")
+
+    if models_flat:
+        lines.append("**Modelos usados:**")
+        lines.extend([f"- {m}" for m in models_flat])
+        lines.append("")
+
+    lines.append("**Detalhe por etapa:**")
+    for step in steps_run:
+        icon = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(step.get("status", ""), "⚙️")
+        title = step.get("title") or step.get("tool", "?")
+        tool_name = step.get("tool", "?")
+        lines.append(f"- {icon} {title} (`{tool_name}`)")
+        nested_tools = step.get("tools_used") or []
+        if nested_tools:
+            lines.append(f"  - chain: {', '.join(nested_tools)}")
+        if step.get("engine"):
+            lines.append(f"  - engine: {step.get('engine')}")
+        if step.get("model"):
+            lines.append(f"  - model: {step.get('model')}")
+
+    return "\n".join(lines).strip()
+
+
+def _publish_execution_trace_in_chat(exec_result: dict) -> None:
+    steps_run = exec_result.get("steps_run", []) or []
+    md = _build_tools_trace_markdown(steps_run, status=exec_result.get("status", ""))
+    if not md:
+        return
+    chat_add(
+        "assistant",
+        "🔎 **Rastro de execução (tools e engine)**\n\nResumo técnico da execução concluída.",
+        meta={
+            "collapsible_markdown": md,
+            "collapsible_label": "Expandir rastro técnico",
         },
     )
 
@@ -1256,6 +1319,18 @@ if st.session_state.get("_batch_reprocess"):
 # Layout principal: col_chat (esq) + col_exec (dir)
 # ---------------------------------------------------------------------------
 
+
+@st.dialog("📝 Debate", width="large")
+def debate_modal(file_path: str) -> None:
+    p = Path(file_path)
+    if not p.exists() or not p.is_file():
+        st.error(f"Arquivo não encontrado: {file_path}")
+        return
+    content = p.read_text(encoding="utf-8")
+    st.caption(str(p))
+    st.markdown(content)
+
+
 col_chat, col_exec = st.columns([2, 1])
 
 # Modal de debate: abrir no ciclo principal (fora da sidebar) para resposta imediata ao clique
@@ -1287,17 +1362,6 @@ with col_exec:
                     if st.session_state.open_plans else None
                 )
                 st.rerun()
-
-
-@st.dialog("📝 Debate", width="large")
-def debate_modal(file_path: str) -> None:
-    p = Path(file_path)
-    if not p.exists() or not p.is_file():
-        st.error(f"Arquivo não encontrado: {file_path}")
-        return
-    content = p.read_text(encoding="utf-8")
-    st.caption(str(p))
-    st.markdown(content)
 
     # Selectbox de planos — sempre visível
     _open_plans = st.session_state.get("open_plans", {})
@@ -1346,15 +1410,26 @@ def debate_modal(file_path: str) -> None:
     if _active_plan_id and _active_plan_id in _open_plans:
         _plan = _open_plans[_active_plan_id]
         _state = _plan.get("state", "")
-        _state_icon = {"planning": "🧠", "running": "⚙️", "standby": "⏸", "resuming": "🔄",
-                       "done": "✅", "error": "❌"}.get(_state, "❓")
+        _state_icon = {
+            "planning": "🧠",
+            "running": "⚙️",
+            "standby": "⏸",
+            "resuming": "🔄",
+            "done": "✅",
+            "error": "❌",
+        }.get(_state, "❓")
         st.markdown(f"**{_state_icon} {_plan.get('goal', _active_plan_id)[:60]}**")
         st.caption(f"ID: `{_active_plan_id}` · Estado: **{_state}**")
         _steps = _plan.get("steps", [])
         if _steps:
             for _s in _steps:
-                _si = {"pending": "⏳", "done": "✅", "error": "❌",
-                       "running": "⚙️", "skipped": "⏭️"}.get(_s.get("status", "pending"), "⏳")
+                _si = {
+                    "pending": "⏳",
+                    "done": "✅",
+                    "error": "❌",
+                    "running": "⚙️",
+                    "skipped": "⏭️",
+                }.get(_s.get("status", "pending"), "⏳")
                 st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
             _debate_file = _plan.get("debate_file", "")
             if _debate_file:
@@ -1432,6 +1507,15 @@ def debate_modal(file_path: str) -> None:
     if _use_planner != st.session_state.get("use_planner"):
         st.session_state.use_planner = _use_planner
         st.rerun()
+
+    _trace_plan_id = st.session_state.get("last_tools_trace_plan_id", "")
+    _trace_steps = st.session_state.get("last_tools_trace", [])
+    if _trace_steps and (_trace_plan_id == (st.session_state.get("active_plan_id") or "")):
+        st.divider()
+        st.caption("🛠️ Rastro técnico da última execução")
+        with st.expander("Ver tools/modelos usados", expanded=False):
+            st.markdown(_build_tools_trace_markdown(_trace_steps))
+
 
 with col_chat:
     # (standby banner movido para abaixo das mensagens)
@@ -1787,11 +1871,14 @@ if _is_standby_routing:
                 if _rs.get("preview"):
                     st.caption(_rs.get("preview"))
         _res_exec_status_val = _res_exec_result.get("status", "")
+        st.session_state["last_tools_trace"] = _res_exec_result.get("steps_run", []) or []
+        st.session_state["last_tools_trace_plan_id"] = _active_pid
         # Recarrega plano do disk (steps/status atualizados pelo executor)
         _reload_plan_from_store(_active_pid, _resume_persona)
         if is_error(_res_exec_result):
             chat_add("assistant", _resume_reply)
             chat_add("assistant", f"❌ Falha na execução: {_res_exec_result['error']}")
+            _publish_execution_trace_in_chat(_res_exec_result)
         elif _res_exec_status_val == "standby":
             _q = _res_exec_result.get("question", "")
             st.session_state.open_plans[_active_pid]["state"] = "standby"
@@ -1801,6 +1888,7 @@ if _is_standby_routing:
                 "assistant",
                 _resume_reply + f"\n\n⏸ **Pausado** após {_n_done} step(s).\n\n**Pergunta:** {_q}",
             )
+            _publish_execution_trace_in_chat(_res_exec_result)
         elif _res_exec_status_val == "done":
             st.session_state.open_plans[_active_pid]["state"] = "done"
             _n_steps = _res_exec_result.get("steps_completed", 0)
@@ -1818,10 +1906,12 @@ if _is_standby_routing:
                 "assistant",
                 _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}." + _debate_msg,
             )
+            _publish_execution_trace_in_chat(_res_exec_result)
             if _debate_file:
                 _publish_debate_in_chat(_debate_file)
         else:
             chat_add("assistant", _resume_reply)
+            _publish_execution_trace_in_chat(_res_exec_result)
     else:
         chat_add("assistant", _resume_reply)
     st.rerun()
@@ -1905,10 +1995,13 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     if _es.get("preview"):
                         st.caption(_es.get("preview"))
             _exec_status_val = _exec_result.get("status", "")
+            st.session_state["last_tools_trace"] = _exec_result.get("steps_run", []) or []
+            st.session_state["last_tools_trace_plan_id"] = _new_plan_id
             # Recarrega plano do disk (steps/status atualizados pelo executor)
             _reload_plan_from_store(_new_plan_id, _exec_persona)
             if is_error(_exec_result):
                 chat_add("assistant", f"❌ Falha na execução do plano: {_exec_result['error']}")
+                _publish_execution_trace_in_chat(_exec_result)
             elif _exec_status_val == "standby":
                 _q = _exec_result.get("question", "")
                 st.session_state.open_plans[_new_plan_id]["state"] = "standby"
@@ -1919,6 +2012,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     f"⏸ **Plano pausado** após {_n_done} step(s).\n\n**Pergunta:** {_q}\n\n"
                     f"Responda no chat ou envie os arquivos necessários para continuar.",
                 )
+                _publish_execution_trace_in_chat(_exec_result)
             elif _exec_status_val == "done":
                 st.session_state.open_plans[_new_plan_id]["state"] = "done"
                 _n_steps = _exec_result.get("steps_completed", 0)
@@ -1936,6 +2030,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     "assistant",
                     f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}." + _debate_msg,
                 )
+                _publish_execution_trace_in_chat(_exec_result)
                 if _debate_file:
                     _publish_debate_in_chat(_debate_file)
         st.rerun()

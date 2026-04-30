@@ -1,0 +1,138 @@
+plan_id: '20260429_195008'
+persona: proadi-susi
+goal: Ingerir e memorizar conteúdo (arquivos locais) para a persona proadi-susi
+state: standby
+created: '2026-04-29T19:50:08'
+updated: '2026-04-29T19:55:22'
+reasoning: O objetivo é ingestar e memorizar conteúdo para a persona proadi-susi,
+  que tem arquivos locais disponíveis.
+pending_reason: "Erro no step 'uploader': Sem saída. stderr: usage: uploader.py [-h]\
+  \ --file FILE --persona PERSONA\n                   [--type {auto,audio,text,pdf,image}]\n\
+  \                   [--pages-per-section PAGES_PER_SECTION]\n            . Argumentos\
+  \ CLI incorretos — verifique os inputs esperados pela tool."
+sources_received:
+- &id001
+  type: audio_file
+  source: C:\repository\firekeeper\data\uploads\proadi-susi\05.07.2024 - Cap. XII
+    - Amai os Vossos Inimigos - O Ódio (5).mp3
+  filename: 05.07.2024 - Cap. XII - Amai os Vossos Inimigos - O Ódio (5).mp3
+  pipeline_hint:
+  - uploader
+  - transcriber
+  - formatter
+  - interpreter
+  - ingestor
+  needs_sandbox_tool: false
+- type: context_note
+  source: pode ir para o próximo step
+  pipeline_hint: []
+steps:
+- step: 0
+  title: 'Upload: 05.07.2024 - Cap. XII - Amai os Vossos Inimigos - O Ódio (5).mp3'
+  tool: uploader
+  description: Processar fonte audio_file
+  cli_args:
+    file: C:\repository\firekeeper\data\uploads\proadi-susi\05.07.2024 - Cap. XII
+      - Amai os Vossos Inimigos - O Ódio (5).mp3
+    persona: proadi-susi
+    type: auto
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 1
+  title: 'Transcrever: 05.07.2024 - Cap. XII - Amai os Vossos Inimigos - O Ódio (5).mp3'
+  tool: transcriber
+  description: Processar fonte audio_file
+  cli_args:
+    input: '{downloaded_file}'
+    persona: proadi-susi
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 2
+  title: 'Formatar: 05.07.2024 - Cap. XII - Amai os Vossos Inimigos - O Ódio (5).mp3'
+  tool: formatter
+  description: Processar fonte audio_file
+  cli_args:
+    batch_id: '{batch_id}'
+    item_index: '0'
+    persona: proadi-susi
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 3
+  title: 'Interpretar: 05.07.2024 - Cap. XII - Amai os Vossos Inimigos - O Ódio (5).mp3'
+  tool: interpreter
+  description: Processar fonte audio_file
+  cli_args:
+    file: '{md_file}'
+    batch_id: '{batch_id}'
+    item_index: '0'
+    persona: proadi-susi
+  produces: ingestao
+  depends_on: []
+  status: error
+  source_ref: *id001
+- step: 4
+  title: 'Indexar: 05.07.2024 - Cap. XII - Amai os Vossos Inimigos - O Ódio (5).mp3'
+  tool: ingestor
+  description: Processar fonte audio_file
+  cli_args:
+    file: '{md_file}'
+    collection: proadi-susi
+    batch_id: '{batch_id}'
+  produces: ingestao
+  depends_on: []
+  status: pending
+  source_ref: *id001
+- step: 5
+  title: Registrar nota de contexto
+  tool: context_note
+  description: Adicionar nota do usuario ao contexto do plano
+  cli_args:
+    text: pode ir para o próximo step
+  produces: context
+  depends_on: []
+  status: pending
+execution_history:
+- event: step_uploader
+  status: done
+  output: '{''status'': ''done'', ''batch_id'': ''20260429_195105'', ''source_type'':
+    ''audio_file'', ''total_items'': 1, ''needs_transcription'': True, ''persona'':
+    ''proadi-susi'', ''batch_file'': ''data\\batches\\proadi-susi\\batch_20260429_195105.md''}'
+  ts: '2026-04-29T19:51:05'
+- event: step_uploader
+  status: done
+  output: '{''status'': ''done'', ''batch_id'': ''20260429_195227'', ''source_type'':
+    ''audio_file'', ''total_items'': 1, ''needs_transcription'': True, ''persona'':
+    ''proadi-susi'', ''batch_file'': ''data\\batches\\proadi-susi\\batch_20260429_195227.md''}'
+  ts: '2026-04-29T19:52:27'
+- event: step_uploader
+  status: done
+  output: '{''status'': ''done'', ''batch_id'': ''20260429_195305'', ''source_type'':
+    ''audio_file'', ''total_items'': 1, ''needs_transcription'': True, ''persona'':
+    ''proadi-susi'', ''batch_file'': ''data\\batches\\proadi-susi\\batch_20260429_195305.md''}'
+  ts: '2026-04-29T19:53:05'
+- event: step_transcriber
+  status: done
+  output: '{''status'': ''done'', ''file'': ''data\\raw\\proadi-susi\\20260429_195305\\05_07_2024_cap_xii_amai_os_vossos_inimigos_o_odio_5_small_raw.txt'',
+    ''raw_file'': ''data\\raw\\proadi-susi\\20260429_195305\\05_07_2024_cap_xii_amai_os_vossos_inimigos_o_odio_5_small_raw.txt'',
+    ''timestamp_file'': ''data\\raw\\proadi-susi'
+  ts: '2026-04-29T19:54:59'
+- event: step_formatter
+  status: done
+  output: '{''status'': ''done'', ''file'': ''C:\\repository\\firekeeper\\data\\markdown\\proadi-susi\\05_07_2024_cap_xii_amai_os_vossos_inimigos_o_odio_5.md'',
+    ''id'': ''doc_92fa0ad88ed9e23466ad7872'', ''title'': ''05.07.2024 - Cap. XII -
+    Amai os Vossos Inimigos - O Ódio (5)'', ''tags'': [''espiritismo'', ''evangelho'',
+    ''caridade'''
+  ts: '2026-04-29T19:55:12'
+- event: step_uploader
+  status: error
+  output: "Sem saída. stderr: usage: uploader.py [-h] --file FILE --persona PERSONA\n\
+    \                   [--type {auto,audio,text,pdf,image}]\n                   [--pages-per-section\
+    \ PAGES_PER_SECTION]\n                   [--chars-per-section CHARS_PER_SECTION]\n\
+    uploader.py: error: unrecognized arguments: --batch-i"
+  ts: '2026-04-29T19:55:22'

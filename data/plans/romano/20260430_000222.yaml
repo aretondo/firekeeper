@@ -1,0 +1,27 @@
+plan_id: '20260430_000222'
+persona: romano
+goal: 'Debate entre personas [proadi-susi, romano] sobre: gera um debate sobre a espiritualidade
+  na saúde entre o romano e o proadi-susi'
+state: standby
+created: '2026-04-30T00:02:22'
+updated: '2026-04-30T00:07:29'
+reasoning: Fluxo de debate deterministico para evitar ambiguidades de fontes.
+pending_reason: Deseja continuar com outro método de debate?
+sources_received: []
+steps:
+- step: 0
+  title: Gerar debate estruturado e salvar em markdown
+  tool: debate_builder
+  description: Executa rodada A/B, reflexão cruzada e síntese final
+  cli_args:
+    topic: gera um debate sobre a espiritualidade na saúde entre o romano e o proadi-susi
+    personas_json: '["proadi-susi", "romano"]'
+    allow_web: '1'
+  produces: debate_markdown
+  depends_on: []
+  status: error
+execution_history:
+- event: step_debate_builder
+  status: error
+  output: '{''error'': ''Timeout após 300s'', ''step'': ''debate_builder''}'
+  ts: '2026-04-30T00:07:23'

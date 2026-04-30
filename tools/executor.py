@@ -56,6 +56,7 @@ def load_config() -> dict[str, Any]:
     load_dotenv(root / ".env", override=True)
     return {
         "root": root,
+        "ollama_model": os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
         "tool_timeouts": {
             "transcriber": int(os.getenv("TRANSCRIBER_TIMEOUT", "600")),
             "formatter": int(os.getenv("FORMATTER_TIMEOUT", "120")),
@@ -215,6 +216,38 @@ def _substitute_template_vars(
                 pass  # mantém o template se a chave não existir ainda
         result[key] = val
     return result
+
+
+def _extract_step_telemetry(tool_name: str, result: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Extrai metadados técnicos de execução para exibir no app."""
+    tools_used: list[str] = []
+    if tool_name:
+        tools_used.append(tool_name)
+
+    nested = result.get("tools_used") or []
+    for t in nested:
+        if isinstance(t, str) and t and t not in tools_used:
+            tools_used.append(t)
+
+    # Fallback útil para tools que hoje não retornam telemetria explícita.
+    if tool_name == "reasoner":
+        for t in ["searcher", "ollama_chat"]:
+            if t not in tools_used:
+                tools_used.append(t)
+
+    model = (result.get("model") or "").strip()
+    if not model and tool_name in {"reasoner", "debate_builder"}:
+        model = str(cfg.get("ollama_model", "")).strip()
+
+    engine = (result.get("engine") or "").strip()
+    if not engine and tool_name in {"reasoner", "debate_builder"}:
+        engine = "ollama"
+
+    return {
+        "tools_used": tools_used,
+        "model": model,
+        "engine": engine,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -573,8 +606,18 @@ def execute_meta_plan(
             consecutive_errors = 0
 
         _preview = (result.get("text") or result.get("summary") or "")[:500]
+        _telemetry = _extract_step_telemetry(tool_name, result, cfg)
         log(f"  result   : status={step_status} {'error='+result.get('error','')[:120] if step_status=='error' else 'ok'}")
-        steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": step_status, "preview": _preview})
+        steps_run.append({
+            "step": step_idx,
+            "tool": tool_name,
+            "title": label,
+            "status": step_status,
+            "preview": _preview,
+            "tools_used": _telemetry["tools_used"],
+            "model": _telemetry["model"],
+            "engine": _telemetry["engine"],
+        })
 
         update_plan_state(
             plan_id, persona, "running",

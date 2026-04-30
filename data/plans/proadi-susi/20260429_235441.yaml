@@ -1,0 +1,27 @@
+plan_id: '20260429_235441'
+persona: proadi-susi
+goal: 'Debate entre personas [proadi-susi, romano] sobre: gera um debate sobre a espiritualidade
+  na saúde entre o romano e o proadi-susi'
+state: standby
+created: '2026-04-29T23:54:41'
+updated: '2026-04-29T23:54:41'
+reasoning: O objetivo é gerar um debate sobre a espiritualidade na saúde entre as
+  personas proadi-susi e romano. Como estamos em uma sala de debates, podemos usar
+  qualquer ferramenta de consulta, mas não ingestão.
+pending_reason: Pergunta ao usuário se ele deseja incluir algum tipo específico de
+  fonte (arquivo ou URL)
+sources_received: []
+steps:
+- step: 1
+  title: Classificar as fontes
+  tool: source_classifier
+  description: Detectar o tipo de cada fonte (arquivo, URL, texto) para o meta_planner
+  cli_args:
+    files: ''
+    urls: ''
+    text: ''
+  produces: lista de fontes classificadas
+  depends_on:
+  - 0
+  status: pending
+execution_history: []

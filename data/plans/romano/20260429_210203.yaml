@@ -1,0 +1,134 @@
+plan_id: '20260429_210203'
+persona: romano
+goal: Ingerir e memorizar conteúdo (arquivos locais) para a persona romano
+state: done
+created: '2026-04-29T21:02:03'
+updated: '2026-04-29T21:08:04'
+reasoning: O objetivo é ingesar e memorizar conteúdo para a persona romano, que está
+  na sala_de_aula. O contexto disponível indica que há arquivos locais disponíveis.
+pending_reason: Qual é o tipo de arquivo local?; Quais são os arquivos específicos
+  que precisam ser ingestados?
+sources_received:
+- &id001
+  type: audio_file
+  source: C:\repository\firekeeper\data\uploads\romano\11.02.2026 - Cap. XVIII - Muitos
+    os Chamados e Poucos os Escolhidos - A Porta Estreita (3).mp3
+  filename: 11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos -
+    A Porta Estreita (3).mp3
+  pipeline_hint:
+  - uploader
+  - transcriber
+  - formatter
+  - interpreter
+  - ingestor
+  needs_sandbox_tool: false
+- type: context_note
+  source: é um mp3 sobre espiritismo
+  pipeline_hint: []
+steps:
+- step: 0
+  title: 'Upload: 11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos
+    - A Porta Estreita (3).mp3'
+  tool: uploader
+  description: Processar fonte audio_file
+  cli_args:
+    file: C:\repository\firekeeper\data\uploads\romano\11.02.2026 - Cap. XVIII - Muitos
+      os Chamados e Poucos os Escolhidos - A Porta Estreita (3).mp3
+    persona: romano
+    type: auto
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 1
+  title: 'Transcrever: 11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos
+    - A Porta Estreita (3).mp3'
+  tool: transcriber
+  description: Processar fonte audio_file
+  cli_args:
+    input: '{downloaded_file}'
+    persona: romano
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 2
+  title: 'Formatar: 11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos
+    - A Porta Estreita (3).mp3'
+  tool: formatter
+  description: Processar fonte audio_file
+  cli_args:
+    batch_id: '{batch_id}'
+    item_index: '0'
+    persona: romano
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 3
+  title: 'Interpretar: 11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos
+    - A Porta Estreita (3).mp3'
+  tool: interpreter
+  description: Processar fonte audio_file
+  cli_args:
+    file: '{md_file}'
+    batch_id: '{batch_id}'
+    item_index: '0'
+    persona: romano
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 4
+  title: 'Indexar: 11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos
+    - A Porta Estreita (3).mp3'
+  tool: ingestor
+  description: Processar fonte audio_file
+  cli_args:
+    file: '{md_file}'
+    collection: romano
+    batch_id: '{batch_id}'
+  produces: ingestao
+  depends_on: []
+  status: done
+  source_ref: *id001
+- step: 5
+  title: Registrar nota de contexto
+  tool: context_note
+  description: Adicionar nota do usuario ao contexto do plano
+  cli_args:
+    text: é um mp3 sobre espiritismo
+  produces: context
+  depends_on: []
+  status: done
+execution_history:
+- event: step_uploader
+  status: done
+  output: '{''status'': ''done'', ''batch_id'': ''20260429_210331'', ''source_type'':
+    ''audio_file'', ''total_items'': 1, ''needs_transcription'': True, ''persona'':
+    ''romano'', ''batch_file'': ''data\\batches\\romano\\batch_20260429_210331.md''}'
+  ts: '2026-04-29T21:03:31'
+- event: step_transcriber
+  status: done
+  output: '{''status'': ''done'', ''file'': ''data\\raw\\romano\\20260429_210331\\11_02_2026_cap_xviii_muitos_os_chamados_e_poucos_os_escolhidos_a_porta_estreita__small_raw.txt'',
+    ''raw_file'': ''data\\raw\\romano\\20260429_210331\\11_02_2026_cap_xviii_muitos_os_chamados_e_poucos_os_escolhidos_a_porta_estreita__small_raw'
+  ts: '2026-04-29T21:05:56'
+- event: step_formatter
+  status: done
+  output: '{''status'': ''done'', ''file'': ''C:\\repository\\firekeeper\\data\\markdown\\romano\\11_02_2026_cap_xviii_muitos_os_chamados_e_poucos_os_escolhidos_a_porta_estreita_.md'',
+    ''id'': ''doc_764d7d8f40616117d7274560'', ''title'': ''11.02.2026 - Cap. XVIII
+    - Muitos os Chamados e Poucos os Escolhidos - A Porta Estreita'
+  ts: '2026-04-29T21:06:09'
+- event: step_interpreter
+  status: done
+  output: '{''status'': ''done'', ''file'': ''C:\\repository\\firekeeper\\data\\markdown\\romano\\11_02_2026_cap_xviii_muitos_os_chamados_e_poucos_os_escolhidos_a_porta_estreita_.md'',
+    ''speaker_name'': ''11.02.2026 - Cap. XVIII - Muitos os Chamados e Poucos os Escolhidos
+    - A Porta Estreita (3)'', ''chars_added'': 8610, ''se'
+  ts: '2026-04-29T21:07:26'
+- event: step_ingestor
+  status: done
+  output: '{''status'': ''done'', ''doc_id'': ''doc_764d7d8f40616117d7274560'', ''chunks_inserted'':
+    37, ''collection'': ''romano'', ''title'': ''11.02.2026 - Cap. XVIII - Muitos
+    os Chamados e Poucos os Escolhidos - A Porta Estreita (3)'', ''embedding_backend'':
+    ''ollama'', ''batch_updated'': {''batch_id'': ''20260429_210331'', ''item_ind'
+  ts: '2026-04-29T21:07:53'

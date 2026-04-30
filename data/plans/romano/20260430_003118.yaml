@@ -1,0 +1,388 @@
+plan_id: '20260430_003118'
+persona: romano
+goal: 'Debate entre personas [romano, proadi-susi, socrates] sobre: cuidado espiritual'
+state: resuming
+created: '2026-04-30T00:31:18'
+updated: '2026-04-30T00:31:18'
+reasoning: Debate precisa das perguntas iniciais para montar as rodadas.
+pending_reason: ''
+sources_received: []
+metadata:
+  room: sala_de_debates
+  topic: cuidado espiritual
+  debate_personas:
+  - romano
+  - proadi-susi
+  - socrates
+  debate_topology: all_to_all
+  debate_rounds: 2
+  debate_reply_depth: 1
+  debate_questions:
+  - Como integrar espiritualidade sem impor crenças?
+  - Quais são os limites éticos desse cuidado?
+steps:
+- step: 0
+  title: 'Rodada 1: posição inicial de romano'
+  tool: debate_builder
+  description: Gera a posição inicial de romano para a pergunta 1
+  cli_args:
+    mode: position
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: romano
+    angle: equilibrado
+    allow_web: '1'
+    output_key: debate_q0_open_romano
+  produces: debate_q0_open_romano
+  depends_on: []
+  status: pending
+- step: 1
+  title: 'Rodada 1: posição inicial de proadi-susi'
+  tool: debate_builder
+  description: Gera a posição inicial de proadi-susi para a pergunta 1
+  cli_args:
+    mode: position
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: proadi-susi
+    angle: complementar
+    allow_web: '1'
+    output_key: debate_q0_open_proadi_susi
+  produces: debate_q0_open_proadi_susi
+  depends_on: []
+  status: pending
+- step: 2
+  title: 'Rodada 1: posição inicial de socrates'
+  tool: debate_builder
+  description: Gera a posição inicial de socrates para a pergunta 1
+  cli_args:
+    mode: position
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: socrates
+    angle: complementar
+    allow_web: '1'
+    output_key: debate_q0_open_socrates
+  produces: debate_q0_open_socrates
+  depends_on: []
+  status: pending
+- step: 3
+  title: 'Rodada 1: replica de romano para proadi-susi'
+  tool: debate_builder
+  description: Gera replica de romano respondendo a proadi-susi
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: romano
+    other_persona: proadi-susi
+    previous_text: '{debate_q0_open_proadi_susi}'
+    output_key: debate_q0_replica_romano_to_proadi_susi
+  produces: debate_q0_replica_romano_to_proadi_susi
+  depends_on:
+  - 1
+  status: pending
+- step: 4
+  title: 'Rodada 1: replica de romano para socrates'
+  tool: debate_builder
+  description: Gera replica de romano respondendo a socrates
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: romano
+    other_persona: socrates
+    previous_text: '{debate_q0_open_socrates}'
+    output_key: debate_q0_replica_romano_to_socrates
+  produces: debate_q0_replica_romano_to_socrates
+  depends_on:
+  - 2
+  status: pending
+- step: 5
+  title: 'Rodada 1: replica de proadi-susi para romano'
+  tool: debate_builder
+  description: Gera replica de proadi-susi respondendo a romano
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: proadi-susi
+    other_persona: romano
+    previous_text: '{debate_q0_open_romano}'
+    output_key: debate_q0_replica_proadi_susi_to_romano
+  produces: debate_q0_replica_proadi_susi_to_romano
+  depends_on:
+  - 0
+  status: pending
+- step: 6
+  title: 'Rodada 1: replica de proadi-susi para socrates'
+  tool: debate_builder
+  description: Gera replica de proadi-susi respondendo a socrates
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: proadi-susi
+    other_persona: socrates
+    previous_text: '{debate_q0_open_socrates}'
+    output_key: debate_q0_replica_proadi_susi_to_socrates
+  produces: debate_q0_replica_proadi_susi_to_socrates
+  depends_on:
+  - 2
+  status: pending
+- step: 7
+  title: 'Rodada 1: replica de socrates para romano'
+  tool: debate_builder
+  description: Gera replica de socrates respondendo a romano
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: socrates
+    other_persona: romano
+    previous_text: '{debate_q0_open_romano}'
+    output_key: debate_q0_replica_socrates_to_romano
+  produces: debate_q0_replica_socrates_to_romano
+  depends_on:
+  - 0
+  status: pending
+- step: 8
+  title: 'Rodada 1: replica de socrates para proadi-susi'
+  tool: debate_builder
+  description: Gera replica de socrates respondendo a proadi-susi
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Como integrar espiritualidade sem impor crenças?
+    round_index: '0'
+    speaker: socrates
+    other_persona: proadi-susi
+    previous_text: '{debate_q0_open_proadi_susi}'
+    output_key: debate_q0_replica_socrates_to_proadi_susi
+  produces: debate_q0_replica_socrates_to_proadi_susi
+  depends_on:
+  - 1
+  status: pending
+- step: 9
+  title: 'Rodada 2: posição inicial de romano'
+  tool: debate_builder
+  description: Gera a posição inicial de romano para a pergunta 2
+  cli_args:
+    mode: position
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: romano
+    angle: equilibrado
+    allow_web: '1'
+    output_key: debate_q1_open_romano
+  produces: debate_q1_open_romano
+  depends_on: []
+  status: pending
+- step: 10
+  title: 'Rodada 2: posição inicial de proadi-susi'
+  tool: debate_builder
+  description: Gera a posição inicial de proadi-susi para a pergunta 2
+  cli_args:
+    mode: position
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: proadi-susi
+    angle: complementar
+    allow_web: '1'
+    output_key: debate_q1_open_proadi_susi
+  produces: debate_q1_open_proadi_susi
+  depends_on: []
+  status: pending
+- step: 11
+  title: 'Rodada 2: posição inicial de socrates'
+  tool: debate_builder
+  description: Gera a posição inicial de socrates para a pergunta 2
+  cli_args:
+    mode: position
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: socrates
+    angle: complementar
+    allow_web: '1'
+    output_key: debate_q1_open_socrates
+  produces: debate_q1_open_socrates
+  depends_on: []
+  status: pending
+- step: 12
+  title: 'Rodada 2: replica de romano para proadi-susi'
+  tool: debate_builder
+  description: Gera replica de romano respondendo a proadi-susi
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: romano
+    other_persona: proadi-susi
+    previous_text: '{debate_q1_open_proadi_susi}'
+    output_key: debate_q1_replica_romano_to_proadi_susi
+  produces: debate_q1_replica_romano_to_proadi_susi
+  depends_on:
+  - 10
+  status: pending
+- step: 13
+  title: 'Rodada 2: replica de romano para socrates'
+  tool: debate_builder
+  description: Gera replica de romano respondendo a socrates
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: romano
+    other_persona: socrates
+    previous_text: '{debate_q1_open_socrates}'
+    output_key: debate_q1_replica_romano_to_socrates
+  produces: debate_q1_replica_romano_to_socrates
+  depends_on:
+  - 11
+  status: pending
+- step: 14
+  title: 'Rodada 2: replica de proadi-susi para romano'
+  tool: debate_builder
+  description: Gera replica de proadi-susi respondendo a romano
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: proadi-susi
+    other_persona: romano
+    previous_text: '{debate_q1_open_romano}'
+    output_key: debate_q1_replica_proadi_susi_to_romano
+  produces: debate_q1_replica_proadi_susi_to_romano
+  depends_on:
+  - 9
+  status: pending
+- step: 15
+  title: 'Rodada 2: replica de proadi-susi para socrates'
+  tool: debate_builder
+  description: Gera replica de proadi-susi respondendo a socrates
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: proadi-susi
+    other_persona: socrates
+    previous_text: '{debate_q1_open_socrates}'
+    output_key: debate_q1_replica_proadi_susi_to_socrates
+  produces: debate_q1_replica_proadi_susi_to_socrates
+  depends_on:
+  - 11
+  status: pending
+- step: 16
+  title: 'Rodada 2: replica de socrates para romano'
+  tool: debate_builder
+  description: Gera replica de socrates respondendo a romano
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: socrates
+    other_persona: romano
+    previous_text: '{debate_q1_open_romano}'
+    output_key: debate_q1_replica_socrates_to_romano
+  produces: debate_q1_replica_socrates_to_romano
+  depends_on:
+  - 9
+  status: pending
+- step: 17
+  title: 'Rodada 2: replica de socrates para proadi-susi'
+  tool: debate_builder
+  description: Gera replica de socrates respondendo a proadi-susi
+  cli_args:
+    mode: reflection
+    phase: replica
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    question: Quais são os limites éticos desse cuidado?
+    round_index: '1'
+    speaker: socrates
+    other_persona: proadi-susi
+    previous_text: '{debate_q1_open_proadi_susi}'
+    output_key: debate_q1_replica_socrates_to_proadi_susi
+  produces: debate_q1_replica_socrates_to_proadi_susi
+  depends_on:
+  - 10
+  status: pending
+- step: 18
+  title: Síntese final e salvamento em markdown
+  tool: debate_builder
+  description: Consolida todas as rodadas e salva o debate completo
+  cli_args:
+    mode: save_multi
+    plan_id: '20260430_003118'
+    topic: cuidado espiritual
+    personas_json: '["romano", "proadi-susi", "socrates"]'
+    questions_json: '["Como integrar espiritualidade sem impor crenças?", "Quais são
+      os limites éticos desse cuidado?"]'
+    topology: all_to_all
+    reply_depth: '1'
+  produces: debate_markdown
+  depends_on:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  - 13
+  - 14
+  - 15
+  - 16
+  - 17
+  status: pending
+execution_history: []

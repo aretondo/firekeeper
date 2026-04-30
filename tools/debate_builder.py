@@ -146,6 +146,14 @@ def _call_llm_text(system_prompt: str, user_prompt: str, cfg: dict[str, Any]) ->
     return out.get("message", {}).get("content", "").strip()
 
 
+def _telemetry(cfg: dict[str, Any], flow: list[str]) -> dict[str, Any]:
+    return {
+        "tools_used": ["debate_builder"] + [f for f in flow if f != "debate_builder"],
+        "engine": "ollama",
+        "model": cfg.get("ollama_model", ""),
+    }
+
+
 def _reason_for_persona(persona: str, question: str, allow_web: bool) -> dict[str, Any]:
     # Reusa o reasoner existente para aproveitar memoria/index da persona.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -470,6 +478,7 @@ def main() -> None:
                 "output_key": args.output_key,
                 "iterations": result.get("iterations", 0),
                 "sources_count": len(result.get("sources", [])),
+                **_telemetry(cfg, ["reasoner", "searcher", "ollama_chat"]),
             })
 
         if mode == "reflection":
@@ -496,6 +505,7 @@ def main() -> None:
                 "output_key": args.output_key,
                 "iterations": 1,
                 "sources_count": 0,
+                **_telemetry(cfg, ["ollama_chat"]),
             })
 
         if mode == "synthesize_save":
@@ -516,6 +526,7 @@ def main() -> None:
                 "personas": [a, b],
                 "debate_file": saved["debate_file"],
                 "summary": saved["synthesis"][:400].strip(),
+                **_telemetry(cfg, ["ollama_chat", "markdown_writer"]),
             })
 
         if mode == "save_multi":
@@ -528,6 +539,7 @@ def main() -> None:
                 "personas": personas,
                 "debate_file": saved["debate_file"],
                 "summary": saved["synthesis"][:400].strip(),
+                **_telemetry(cfg, ["ollama_chat", "markdown_writer"]),
             })
 
         r1 = _generate_position(a, topic, "equilibrado", allow_web)
@@ -576,6 +588,7 @@ def main() -> None:
                 "cross_a_iterations": x1.get("iterations", 0),
                 "cross_b_iterations": x2.get("iterations", 0),
             },
+            **_telemetry(cfg, ["reasoner", "searcher", "ollama_chat", "markdown_writer"]),
         })
     except Exception as exc:
         emit_error(str(exc))

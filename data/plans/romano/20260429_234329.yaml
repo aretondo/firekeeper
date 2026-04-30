@@ -1,0 +1,49 @@
+plan_id: '20260429_234329'
+persona: romano
+goal: 'Debate entre personas [proadi-susi, romano] sobre: gera um debate sobre a espiritualidade
+  na saúde'
+state: planning
+created: '2026-04-29T23:43:29'
+updated: '2026-04-29T23:43:29'
+reasoning: O objetivo é gerar um debate sobre a espiritualidade na saúde entre as
+  personas [proadi-susi, romano]. Como estamos em uma sala de debates, podemos usar
+  qualquer ferramenta de consulta, mas não ingestão.
+pending_reason: Pergunta ao usuário se ele deseja incluir algum conteúdo específico
+  no debate
+sources_received: []
+steps:
+- step: 0
+  title: Definir o escopo do debate
+  tool: meta_planner
+  description: Planejar o objetivo de gerar um debate sobre a espiritualidade na saúde
+  cli_args:
+    goal: gerar um debate sobre a espiritualidade na saúde
+    persona: romano
+  produces: plano de execução
+  depends_on: []
+  status: pending
+- step: 1
+  title: Incluir conteúdo específico no debate (opcional)
+  tool: coder
+  description: Criar uma ferramenta para incluir conteúdo específico no debate, se
+    necessário
+  cli_args:
+    name: incluir_conteudo
+    description: inclui conteúdo específico no debate
+  produces: ferramenta de inclusão de conteúdo
+  depends_on:
+  - step 0
+  status: pending
+- step: 2
+  title: Gerar o debate
+  tool: interpreter
+  description: Reescrever o conteúdo formatado em narrativa de 3ª pessoa para melhorar
+    a qualidade semântica dos embeddings
+  cli_args:
+    file: caminho do arquivo .md gerado
+    batch-id: ID do batch criado
+  produces: debate final
+  depends_on:
+  - step 1
+  status: pending
+execution_history: []
