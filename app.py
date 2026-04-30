@@ -85,6 +85,7 @@ _DEFAULTS: dict = {
     "last_generated_answer": "",
     "last_generated_goal": "",
     "post_pipeline_suggestions": [],
+    "_quick_input": "",
     "standby_uploads": [],        # arquivos enviados enquanto plano em standby
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
@@ -913,7 +914,24 @@ def _publish_next_pipeline_suggestions(exec_result: dict, goal_hint: str = "") -
     for i, s in enumerate(suggestions, start=1):
         lines.append(f"{i}. {s.get('label', 'Opção')} — digite `opção {i}`")
     lines.append("Se preferir, escreva direto: `quero gerar um plano de aula de 5 dias ...`.")
-    chat_add("assistant", "\n".join(lines))
+    chat_add("assistant", "\n".join(lines), meta={"suggestion_cards": suggestions})
+
+
+def _build_intent_chat_context(max_msgs: int = 8, max_chars: int = 2200) -> str:
+    """Build compact recent chat context for intent parsing disambiguation."""
+    history = st.session_state.get("chat_history", []) or []
+    tail = history[-max_msgs:]
+    lines: list[str] = []
+    for msg in tail:
+        role = "Usuário" if msg.get("role") == "user" else "Assistente"
+        text = str(msg.get("text", "")).strip().replace("\n", " ")
+        if not text:
+            continue
+        if len(text) > 260:
+            text = text[:260] + "..."
+        lines.append(f"{role}: {text}")
+    out = "\n".join(lines)
+    return out[:max_chars]
 
 
 # ---------------------------------------------------------------------------
@@ -1634,6 +1652,17 @@ with col_chat:
     for idx, msg in enumerate(st.session_state.chat_history):
         with st.chat_message(msg["role"]):
             st.markdown(msg["text"])
+            _cards = msg.get("suggestion_cards") or []
+            if _cards:
+                _cols = st.columns(min(3, len(_cards)))
+                for _i, _card in enumerate(_cards):
+                    _label = str(_card.get("label") or f"Opção {_i + 1}")
+                    _cmd = str(_card.get("command") or f"opção {_i + 1}")
+                    with _cols[_i % len(_cols)]:
+                        st.caption(_label)
+                        if st.button(f"▶️ Opção {_i + 1}", key=f"suggest_card_{idx}_{_i}", use_container_width=True):
+                            st.session_state["_quick_input"] = f"opção {_i + 1}" if _cmd else f"opção {_i + 1}"
+                            st.rerun()
             if msg.get("collapsible_markdown"):
                 with st.expander(msg.get("collapsible_label", "Expandir conteúdo"), expanded=False):
                     st.markdown(msg.get("collapsible_markdown", ""))
@@ -1779,10 +1808,13 @@ if st.session_state.pending_action:
 # Entrada do usuário
 # ---------------------------------------------------------------------------
 
-user_input = st.chat_input(
+_chat_typed_input = st.chat_input(
     "Mensagem... (ex: guarda https://... na memória do Romano  |  o que o Romano sabe sobre...?)",
     disabled=st.session_state.pipeline_running,
 )
+
+_quick_input = str(st.session_state.pop("_quick_input", "") or "").strip()
+user_input = _chat_typed_input or _quick_input
 
 if not user_input:
     st.stop()
@@ -1837,8 +1869,21 @@ _has_standby_pre = (
 _intent_input = user_input
 if _suggestions and not _has_standby_pre:
     _m_opt = re.search(r"\b(?:op(?:ç|c)ão|option)\s*(\d{1,2})\b", user_input.strip().lower())
+    _idx = -1
     if _m_opt:
         _idx = int(_m_opt.group(1)) - 1
+    else:
+        _low = user_input.strip().lower()
+        for _j, _cand in enumerate(_suggestions):
+            _cmd_c = str(_cand.get("command", "")).strip().lower()
+            _lbl_c = str(_cand.get("label", "")).strip().lower()
+            if _cmd_c and (_low == _cmd_c or _cmd_c in _low):
+                _idx = _j
+                break
+            if _lbl_c and _lbl_c in _low:
+                _idx = _j
+                break
+    if _idx >= 0:
         if 0 <= _idx < len(_suggestions):
             _selected = _suggestions[_idx]
             _stype = str(_selected.get("type", "prompt")).strip()
@@ -1861,9 +1906,11 @@ if _suggestions and not _has_standby_pre:
 
 # Interpreta intenção via intent_parser
 with st.spinner("Interpretando..."):
+    _chat_context_for_intent = _build_intent_chat_context()
     intent = run_tool(
         str(TOOLS_DIR / "intent_parser.py"),
         "--message", _intent_input,
+        *(["--chat-context", _chat_context_for_intent] if _chat_context_for_intent else []),
         *(["--persona", active_persona] if active_persona else []),
         timeout=60,
     )

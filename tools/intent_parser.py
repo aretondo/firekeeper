@@ -4,6 +4,7 @@
 CLI actions:
 - --message "<text>"  — free text from user
 - --persona <name>    — (optional) active persona context
+- --chat-context <txt> — (optional) compact recent chat transcript for disambiguation
 
 Output contract:
 - Success: JSON in stdout with enriched intent fields
@@ -445,7 +446,12 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
     return result
 
 
-def llm_parse(message: str, persona_hint: str | None, cfg: AppConfig) -> dict[str, Any] | None:
+def llm_parse(
+    message: str,
+    persona_hint: str | None,
+    cfg: AppConfig,
+    chat_context: str | None = None,
+) -> dict[str, Any] | None:
     """Call Ollama to parse intent. Returns None if Ollama is unavailable or fails."""
     try:
         import ollama as ollama_sdk
@@ -453,7 +459,13 @@ def llm_parse(message: str, persona_hint: str | None, cfg: AppConfig) -> dict[st
         log_stderr("ollama SDK não instalado, usando heurística")
         return None
 
-    user_content = f"[Persona atual: {persona_hint}]\n{message}" if persona_hint else message
+    sections: list[str] = []
+    if persona_hint:
+        sections.append(f"[Persona atual: {persona_hint}]")
+    if chat_context:
+        sections.append("[Contexto recente do chat]\n" + chat_context)
+    sections.append(message)
+    user_content = "\n\n".join(sections)
 
     try:
         log_stderr(f"chamando ollama modelo={cfg.ollama_model}")
@@ -571,9 +583,10 @@ def parse_intent(
     persona_hint: str | None,
     cfg: AppConfig,
     known_personas: list[str],
+    chat_context: str | None = None,
 ) -> dict[str, Any]:
     """Try LLM first, fall back to heuristic."""
-    result = llm_parse(message, persona_hint, cfg)
+    result = llm_parse(message, persona_hint, cfg, chat_context=chat_context)
 
     if result is None:
         log_stderr("usando fallback heurístico")
@@ -606,6 +619,12 @@ Exemplos:
         default=None,
         help="Persona de contexto atual (opcional, usado como fallback se não detectada na mensagem)",
     )
+    parser.add_argument(
+        "--chat-context",
+        required=False,
+        default="",
+        help="Contexto recente do chat (opcional) para desambiguar referências como 'isso' e 'aquilo'",
+    )
     return parser.parse_args()
 
 
@@ -619,7 +638,7 @@ def main() -> None:
     if not message:
         emit_error("Mensagem não pode ser vazia")
 
-    result = parse_intent(message, args.persona, cfg, known_personas)
+    result = parse_intent(message, args.persona, cfg, known_personas, chat_context=(args.chat_context or ""))
     emit(result)
 
 
