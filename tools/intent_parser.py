@@ -494,7 +494,7 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
         _src = "arquivos locais" if _lf else result.get("url", "")
         goal = f"Ingerir e memorizar conteúdo ({_src}) para a persona {result.get('persona', '')}"
     elif action == "ask":
-        goal = result.get("question", message)[:120]
+        goal = result.get("question", message)
     elif action == "search_web":
         goal = f"Pesquisar '{result.get('query', '')}' na web e memorizar para {result.get('persona', '')}"
     elif action == "create_persona":
@@ -506,7 +506,7 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
     elif action == "list":
         goal = f"Listar memórias de {result.get('persona', '') or 'todas as personas'}"
     else:
-        goal = message[:120]
+        goal = message
 
     # entities: structured key→value pairs from the result
     entities: dict[str, Any] = {}

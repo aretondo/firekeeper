@@ -106,7 +106,7 @@ def _has_placeholder(cli_args: dict[str, Any]) -> list[str]:
 _TOOL_VALID_ARGS: dict[str, set[str]] = {
     "uploader":          {"file", "persona", "type", "pages_per_section", "chars_per_section"},
     "transcriber":       {"input", "persona", "model", "device", "no_vad", "force"},
-    "formatter":         {"batch_id", "item_index", "persona"},
+    "formatter":         {"batch_id", "item_index", "persona", "title", "notes", "extra_tags"},
     "interpreter":       {"file", "batch_id", "item_index", "persona"},
     "ingestor":          {"file", "collection", "batch_id", "item_index"},
     "downloader":        {"url", "persona"},

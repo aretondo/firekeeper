@@ -54,6 +54,19 @@ from batch_manager import (
     AppConfig,
 )
 
+STEP_NAME = "playlist_extractor"
+
+TOOL_META = {
+    "name": STEP_NAME,
+    "description": "Extrai itens de playlist/canal sem download e cria batch de ingestão.",
+    "applicable_when": ["URL de playlist", "URL de canal", "pré-processamento de múltiplas mídias"],
+    "inputs": {"url": "URL da playlist/canal", "persona": "nome da persona", "limit": "limite opcional de itens"},
+    "outputs": {"batch_id": "ID do batch criado", "items": "itens extraídos"},
+    "cli_template": "playlist_extractor.py --url {url} --persona {persona} --limit {limit}",
+    "produces_task": "batch_created",
+    "sandbox": False,
+}
+
 
 class PlaylistExtractorConfig(AppConfig):
     """Extensão de AppConfig para playlist_extractor"""

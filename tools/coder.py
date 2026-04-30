@@ -135,10 +135,20 @@ def _validate_code(code: str, name: str) -> list[str]:
     call_names = {getattr(n.func, "id", "") for n in calls}
     if "emit" not in call_names and "emit_error" not in call_names:
         problems.append("emit() / emit_error() nao encontrado")
-    # Verifica subprocess/eval/exec proibidos
-    for forbidden in ("subprocess", "eval", "exec"):
-        if forbidden in code:
-            problems.append(f"uso proibido de '{forbidden}'")
+    # Verifica chamadas proibidas por AST (evita falso positivo em comentário/docstring)
+    forbidden_calls = {"eval", "exec", "system", "popen", "run"}
+    for n in calls:
+        fn = n.func
+        call_name = ""
+        if isinstance(fn, ast.Name):
+            call_name = fn.id
+        elif isinstance(fn, ast.Attribute):
+            call_name = fn.attr
+            if isinstance(fn.value, ast.Name) and fn.value.id == "subprocess":
+                problems.append("uso proibido de 'subprocess'")
+                continue
+        if call_name in forbidden_calls:
+            problems.append(f"uso proibido de '{call_name}'")
     # Verifica tamanho
     lines = code.split("\n")
     if len(lines) > 160:

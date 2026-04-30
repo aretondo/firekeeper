@@ -46,6 +46,17 @@ from dotenv import load_dotenv
 STEP_NAME = "planner"
 MAX_TOKENS = 2048
 
+TOOL_META = {
+    "name": STEP_NAME,
+    "description": "Planeja pipeline de ingestão por item de batch com fallback determinístico.",
+    "applicable_when": ["processamento de item de batch", "decisão de sequência de tools de ingestão"],
+    "inputs": {"batch_id": "ID do batch", "item_index": "índice do item", "persona": "nome da persona", "item_state": "estado do item em JSON"},
+    "outputs": {"pipeline": "steps planejados", "reasoning": "racional de planejamento", "skipped_tools": "tools puladas"},
+    "cli_template": "planner.py --batch-id {batch_id} --item-index {item_index} --persona {persona}",
+    "produces_task": "plan",
+    "sandbox": False,
+}
+
 
 # ---------------------------------------------------------------------------
 # Config

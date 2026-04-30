@@ -38,6 +38,17 @@ MAX_STEPS = 5          # máximo de ciclos reason→act
 MAX_CHUNKS_PER_STEP = 8  # chunks por busca (aumentado para recuperar mais contexto)
 MAX_CONTEXT_CHARS = 16000  # aumentado para comportar chunks maiores (1200 chars) × mais chunks
 
+TOOL_META = {
+    "name": STEP_NAME,
+    "description": "Executa raciocínio iterativo ReAct para responder perguntas com busca na memória e síntese final.",
+    "applicable_when": ["perguntas complexas sobre memória", "geração de conteúdo com base em memória"],
+    "inputs": {"persona": "nome da persona", "question": "pergunta do usuário", "top_k": "chunks por busca (opcional)"},
+    "outputs": {"answer": "resposta final", "sources": "fontes consultadas", "steps": "log de iterações"},
+    "cli_template": "reasoner.py --persona {persona} --question {question} --top-k {top_k}",
+    "produces_task": "reasoning",
+    "sandbox": False,
+}
+
 
 # ---------------------------------------------------------------------------
 # Config

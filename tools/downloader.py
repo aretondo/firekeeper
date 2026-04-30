@@ -334,6 +334,7 @@ def process_batch(batch_id: str, persona: str, cfg: DownloaderConfig) -> Dict:
         
         processed_items = []
         items_processed_count = 0
+        error_count = 0
         
         for item in pending_items:
             item_index = item["index"]
@@ -411,6 +412,7 @@ def process_batch(batch_id: str, persona: str, cfg: DownloaderConfig) -> Dict:
                 
             except Exception as e:
                 error_msg = str(e)
+                error_count += 1
                 
                 # Atualizar status como erro
                 try:
@@ -438,11 +440,13 @@ def process_batch(batch_id: str, persona: str, cfg: DownloaderConfig) -> Dict:
         batch_status = get_batch_status(batch_id, persona, cfg)
         batch_processing_status = "completed" if batch_status["pending_count"] == 0 else "processing"
         
+        overall_status = "partial" if error_count > 0 else "done"
         return {
-            "status": "done",
+            "status": overall_status,
             "batch_id": batch_id,
             "batch_processing": batch_processing_status,
             "items_processed": items_processed_count,
+            "error_count": error_count,
             "total_items": batch_status["total_items"],
             "processed_items": processed_items,
         }
