@@ -111,6 +111,8 @@ _TOOL_VALID_ARGS: dict[str, set[str]] = {
     "ingestor":          {"file", "collection", "batch_id", "item_index"},
     "downloader":        {"url", "persona"},
     "source_classifier": {"files", "urls", "text"},
+    "persona_memory_sync": {"persona", "file", "batch_id", "item_index", "backfill"},
+    "memory_profile":    {"persona", "query"},
     "debate_builder":    {
         "mode", "plan_id", "topic", "question", "questions_json", "personas_json", "allow_web", "persona", "speaker", "angle",
         "other_persona", "previous_text", "output_key", "round_a_text", "round_b_text",
@@ -216,6 +218,68 @@ def _substitute_template_vars(
                 pass  # mantém o template se a chave não existir ainda
         result[key] = val
     return result
+
+
+def _is_atelier_talk_goal_text(goal: str) -> bool:
+    g = (goal or "").lower()
+    has_talk = any(k in g for k in ["palestra", "aula", "topicos", "tópicos", "3 tópicos", "3 topicos"])
+    return has_talk
+
+
+def _requires_final_reasoner_guard(plan: dict[str, Any]) -> bool:
+    metadata = plan.get("metadata", {}) or {}
+    room = str(metadata.get("room", ""))
+    default_pipe = str(metadata.get("default_pipeline_name", ""))
+    if room != "atelie":
+        return False
+    if default_pipe == "atelier_talk_from_memory":
+        return True
+    return _is_atelier_talk_goal_text(str(plan.get("goal", "")))
+
+
+def _has_final_reasoner_completed(all_steps: list[dict[str, Any]], steps_run: list[dict[str, Any]]) -> bool:
+    non_context = [s for s in all_steps if _normalize_tool_name(str(s.get("tool", ""))) != "context_note"]
+    if not non_context:
+        return False
+
+    last_tool = _normalize_tool_name(str(non_context[-1].get("tool", "")))
+    if last_tool != "reasoner":
+        return False
+
+    reasoner_done_hist = any(
+        _normalize_tool_name(str(s.get("tool", ""))) == "reasoner" and s.get("status") == "done"
+        for s in all_steps
+    )
+    reasoner_done_run = any(
+        _normalize_tool_name(str(s.get("tool", ""))) == "reasoner" and s.get("status") == "done"
+        for s in steps_run
+    )
+    return reasoner_done_hist or reasoner_done_run
+
+
+def _guard_reasoner_completion(
+    plan_id: str,
+    persona: str,
+    plan: dict[str, Any],
+    all_steps: list[dict[str, Any]],
+    steps_run: list[dict[str, Any]],
+    update_state_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not _requires_final_reasoner_guard(plan):
+        return None
+    if _has_final_reasoner_completed(all_steps, steps_run):
+        return None
+
+    question = (
+        "Plano de palestra no Atelier não pode concluir sem step final de reasoner. "
+        "Revise a pipe para terminar em reasoner e retome o plano."
+    )
+    update_state_fn(plan_id, persona, "standby", pending_reason=question)
+    return {
+        "status": "standby",
+        "plan_id": plan_id,
+        "question": question,
+    }
 
 
 def _resolve_downloaded_file_from_batch(cfg: dict[str, Any], persona: str, batch_id: str) -> str:
@@ -437,10 +501,26 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
             primary = next((s for s in sources if s.get("type") != "context_note"), None)
             if primary and primary.get("source"):
                 context.setdefault("source", primary["source"])
+    elif tool_name == "persona_memory_sync":
+        context["memory_entries_added"] = context.get("memory_entries_added", 0) + int(result.get("memory_entries_added", 0) or 0)
+        if result.get("persona_file"):
+            context["persona_file"] = result.get("persona_file", "")
+    elif tool_name == "memory_profile":
+        if result.get("profile_text"):
+            context["memory_profile_text"] = result.get("profile_text", "")
+            context["memory_profile_prompt"] = result.get("profile_text", "")
+        if result.get("categories"):
+            context["memory_categories"] = result.get("categories", [])
     elif tool_name == "coder":
         if result.get("file"):
             context["generated_tool_file"] = result["file"]
             context["generated_tool_name"] = result.get("name", "")
+    elif tool_name == "reasoner":
+        # Extract answer and sources from reasoner (for Ateliê/memory queries)
+        if result.get("answer"):
+            context["reasoner_answer"] = result.get("answer", "")
+        if result.get("sources"):
+            context["reasoner_sources"] = result.get("sources", [])
     elif tool_name == "debate_builder":
         output_key = result.get("output_key", "")
         if output_key and result.get("text"):
@@ -495,8 +575,17 @@ def execute_meta_plan(
     # Filtra steps ainda pendentes
     remaining = [s for s in all_steps if s.get("status") not in {"done", "skipped"}]
     if not remaining:
+        guarded = _guard_reasoner_completion(plan_id, persona, plan, all_steps, steps_run=[], update_state_fn=update_plan_state)
+        if guarded is not None:
+            return {
+                **guarded,
+                "steps_completed": 0,
+                "chunks_inserted": 0,
+                "answer": "",
+                "sources": [],
+            }
         update_plan_state(plan_id, persona, "done")
-        return {"status": "done", "plan_id": plan_id, "steps_completed": 0, "chunks_inserted": 0}
+        return {"status": "done", "plan_id": plan_id, "steps_completed": 0, "chunks_inserted": 0, "answer": "", "sources": []}
 
     # Marca plano como running
     update_plan_state(plan_id, persona, "running")
@@ -514,18 +603,24 @@ def execute_meta_plan(
     i = 0
     consecutive_errors = 0
     MAX_CONSECUTIVE_ERRORS = 3
+    AUTO_REMEDIATE_MAX_TOTAL = 2
+    AUTO_REMEDIATE_MAX_PER_STEP = 1
+    auto_remediation_total = 0
+    auto_remediation_per_step: dict[int, int] = {}
+    auto_remediation_audit: list[dict[str, Any]] = []
     steps_run: list[dict[str, Any]] = []  # histórico para retorno ao app
 
     # Tools válidas — impede inject de tools imaginárias pelo reflect
     _VALID_TOOLS = {
         "uploader", "transcriber", "formatter", "interpreter", "ingestor",
+        "persona_memory_sync", "memory_profile",
         "sandbox_manager", "downloader", "source_classifier", "coder", "plan_store",
         "reasoner", "searcher", "web_searcher", "qa", "site_analyzer", "debate_builder",
     }
 
     # Tools que aceitam --persona como argumento CLI
     _PERSONA_TOOLS = {"uploader", "transcriber", "formatter", "interpreter",
-                      "source_classifier", "coder", "plan_store"}
+                      "source_classifier", "coder", "plan_store", "persona_memory_sync", "memory_profile"}
     _INTERNAL_ONLY_TOOLS = {"meta_planner", "planner", "intent_parser", "tool_registry"}
 
     while i < len(remaining):
@@ -604,6 +699,96 @@ def execute_meta_plan(
             is_cli_error = "required:" in err_msg or "usage:" in err_msg.lower()
             consecutive_errors += 1
 
+            # Política de auto-remediação: tenta gerar correção no sandbox via coder
+            # e reexecutar o step com orçamento de tentativas controlado.
+            step_attempts = auto_remediation_per_step.get(step_idx, 0)
+            can_auto_remediate = (
+                not dry_run
+                and tool_name not in {"coder", "sandbox_manager", "plan_store", "meta_planner", "intent_parser"}
+                and auto_remediation_total < AUTO_REMEDIATE_MAX_TOTAL
+                and step_attempts < AUTO_REMEDIATE_MAX_PER_STEP
+                and not result.get("requires_approval", False)
+            )
+
+            if can_auto_remediate:
+                auto_remediation_total += 1
+                auto_remediation_per_step[step_idx] = step_attempts + 1
+                _tool_slug = "".join(ch if ch.isalnum() else "_" for ch in tool_name.lower())
+                _fix_name = f"fix_{_tool_slug}_{step_idx}"
+                _coder_args = {
+                    "name": _fix_name,
+                    "description": f"Auto-remediação para falha no step {tool_name}",
+                    "inputs": "tool_name:nome da tool, error:mensagem de erro, cli_args:argumentos atuais",
+                    "outputs": "status:resultado da proposta de correção, suggestion:ação recomendada",
+                    "logic": (
+                        f"Analisar erro da tool '{tool_name}' e sugerir correção segura sem side effects. "
+                        f"Erro: {err_msg[:180]}. "
+                        "Retornar diagnóstico e próximos passos curtos."
+                    ),
+                }
+                _audit_entry: dict[str, Any] = {
+                    "step": step_idx,
+                    "tool": tool_name,
+                    "error": err_msg[:240],
+                    "attempt": auto_remediation_per_step[step_idx],
+                    "coder_tool": _fix_name,
+                }
+
+                coder_result = _run_tool("coder", _coder_args, cfg)
+                if _is_error(coder_result):
+                    _audit_entry["coder_status"] = "error"
+                    _audit_entry["coder_error"] = coder_result.get("error", "")[:240]
+                    auto_remediation_audit.append(_audit_entry)
+                    update_plan_state(
+                        plan_id,
+                        persona,
+                        "running",
+                        execution_entry={
+                            "event": "auto_remediation",
+                            "status": "error",
+                            "output": str(_audit_entry)[:300],
+                        },
+                    )
+                else:
+                    _audit_entry["coder_status"] = "done"
+                    _audit_entry["sandbox_file"] = coder_result.get("file", "")
+                    _audit_entry["approved"] = bool(coder_result.get("approved", False))
+                    # Retry do step original após geração da correção
+                    retry_result = _run_tool(tool_name, cli_args, cfg)
+                    if _is_error(retry_result):
+                        _audit_entry["retry_status"] = "error"
+                        _audit_entry["retry_error"] = retry_result.get("error", "")[:240]
+                        auto_remediation_audit.append(_audit_entry)
+                        update_plan_state(
+                            plan_id,
+                            persona,
+                            "running",
+                            execution_entry={
+                                "event": "auto_remediation",
+                                "status": "error",
+                                "output": str(_audit_entry)[:300],
+                            },
+                        )
+                    else:
+                        _audit_entry["retry_status"] = "done"
+                        auto_remediation_audit.append(_audit_entry)
+                        update_plan_state(
+                            plan_id,
+                            persona,
+                            "running",
+                            execution_entry={
+                                "event": "auto_remediation",
+                                "status": "done",
+                                "output": str(_audit_entry)[:300],
+                            },
+                        )
+                        result = retry_result
+                        err_msg = ""
+                        is_tool_missing = False
+                        is_cli_error = False
+                        consecutive_errors = 0
+                        step_status = "done"
+
             if is_tool_missing or is_cli_error or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 reason = (
                     f"Erro no step '{tool_name}': {err_msg[:200]}. "
@@ -624,6 +809,9 @@ def execute_meta_plan(
                     "steps_run": steps_run,
                     "debate_file": context.get("debate_file", ""),
                     "summary": context.get("debate_summary", ""),
+                    "memory_profile_text": context.get("memory_profile_text", ""),
+                    "memory_categories": context.get("memory_categories", []),
+                    "auto_remediation_audit": auto_remediation_audit,
                 }
         else:
             consecutive_errors = 0
@@ -679,9 +867,27 @@ def execute_meta_plan(
                 "steps_run": steps_run,
                 "debate_file": context.get("debate_file", ""),
                 "summary": context.get("debate_summary", ""),
+                "memory_profile_text": context.get("memory_profile_text", ""),
+                "memory_categories": context.get("memory_categories", []),
+                "auto_remediation_audit": auto_remediation_audit,
             }
 
         if action == "done":
+            guarded = _guard_reasoner_completion(plan_id, persona, plan, all_steps, steps_run, update_state_fn=update_plan_state)
+            if guarded is not None:
+                return {
+                    **guarded,
+                    "steps_completed": steps_completed,
+                    "chunks_inserted": chunks_total,
+                    "steps_run": steps_run,
+                    "debate_file": context.get("debate_file", ""),
+                    "summary": context.get("debate_summary", ""),
+                    "answer": context.get("reasoner_answer", ""),
+                    "sources": context.get("reasoner_sources", []),
+                    "memory_profile_text": context.get("memory_profile_text", ""),
+                    "memory_categories": context.get("memory_categories", []),
+                    "auto_remediation_audit": auto_remediation_audit,
+                }
             update_plan_state(plan_id, persona, "done")
             return {
                 "status": "done",
@@ -691,6 +897,11 @@ def execute_meta_plan(
                 "steps_run": steps_run,
                 "debate_file": context.get("debate_file", ""),
                 "summary": context.get("debate_summary", ""),
+                "answer": context.get("reasoner_answer", ""),
+                "sources": context.get("reasoner_sources", []),
+                "memory_profile_text": context.get("memory_profile_text", ""),
+                "memory_categories": context.get("memory_categories", []),
+                "auto_remediation_audit": auto_remediation_audit,
             }
 
         if action == "inject":
@@ -713,6 +924,22 @@ def execute_meta_plan(
         # continue → próximo step
         i += 1
 
+    guarded = _guard_reasoner_completion(plan_id, persona, plan, all_steps, steps_run, update_state_fn=update_plan_state)
+    if guarded is not None:
+        return {
+            **guarded,
+            "steps_completed": steps_completed,
+            "chunks_inserted": chunks_total,
+            "steps_run": steps_run,
+            "debate_file": context.get("debate_file", ""),
+            "summary": context.get("debate_summary", ""),
+            "answer": context.get("reasoner_answer", ""),
+            "sources": context.get("reasoner_sources", []),
+            "memory_profile_text": context.get("memory_profile_text", ""),
+            "memory_categories": context.get("memory_categories", []),
+            "auto_remediation_audit": auto_remediation_audit,
+        }
+
     update_plan_state(plan_id, persona, "done")
     log(f"{'='*60}")
     log(f"PLANO CONCLUÍDO: {plan_id} — {steps_completed} steps, {chunks_total} chunks")
@@ -724,6 +951,11 @@ def execute_meta_plan(
         "steps_run": steps_run,
         "debate_file": context.get("debate_file", ""),
         "summary": context.get("debate_summary", ""),
+        "answer": context.get("reasoner_answer", ""),
+        "sources": context.get("reasoner_sources", []),
+        "memory_profile_text": context.get("memory_profile_text", ""),
+        "memory_categories": context.get("memory_categories", []),
+        "auto_remediation_audit": auto_remediation_audit,
     }
 
 

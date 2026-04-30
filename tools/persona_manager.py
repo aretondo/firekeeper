@@ -100,6 +100,15 @@ tags_domain: []
 
 {desc_block}
 
+## Memory
+
+### Estrutura
+- Cada entrada deve registrar: data/hora, tipo de treino, fonte, categorias, descrição, reflexão e referências.
+- Novos treinamentos devem ser adicionados automaticamente pelo pipeline.
+
+### Entradas
+- (vazio)
+
 ## Instrucao de Ferramenta
 
 Antes de responder, acione:

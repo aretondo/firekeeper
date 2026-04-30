@@ -13,33 +13,45 @@ from pathlib import Path
 PIPELINE_COLLECTION: dict[str, dict[str, object]] = {
     "local_media_ingest": {
         "label": "Local media ingest",
-        "description": "Local audio/video file -> upload, transcribe, format, interpret, index.",
+        "description": "Local audio/video file -> upload, transcribe, format, interpret, sync persona memory, index.",
         "source_types": ["audio_file", "video_file"],
-        "tools": ["uploader", "transcriber", "formatter", "interpreter", "ingestor"],
+        "tools": ["uploader", "transcriber", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
     },
     "media_url_ingest": {
         "label": "Remote media ingest",
-        "description": "Remote media URL -> download, transcribe, format, interpret, index.",
+        "description": "Remote media URL -> download, transcribe, format, interpret, sync persona memory, index.",
         "source_types": ["youtube", "soundcloud", "youtube_playlist", "soundcloud_playlist", "media_url"],
-        "tools": ["downloader", "transcriber", "formatter", "interpreter", "ingestor"],
+        "tools": ["downloader", "transcriber", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
     },
     "local_document_ingest": {
         "label": "Local document ingest",
-        "description": "Local document/text -> upload, format, interpret, index.",
+        "description": "Local document/text -> upload, format, interpret, sync persona memory, index.",
         "source_types": ["pdf", "text_file", "spreadsheet"],
-        "tools": ["uploader", "formatter", "interpreter", "ingestor"],
+        "tools": ["uploader", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
     },
     "webpage_ingest": {
         "label": "Webpage ingest",
-        "description": "Web page URL -> download/crawl, format, interpret, index.",
+        "description": "Web page URL -> download/crawl, format, interpret, sync persona memory, index.",
         "source_types": ["webpage"],
-        "tools": ["downloader", "formatter", "interpreter", "ingestor"],
+        "tools": ["downloader", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
+    },
+    "atelier_memory_overview": {
+        "label": "Atelier memory overview",
+        "description": "Build category overview of everything persona knows, then reason final answer with examples.",
+        "source_types": ["atelie_memory_overview_goal"],
+        "tools": ["memory_profile", "reasoner"],
     },
     "atelier_content_generation": {
         "label": "Atelier content generation",
         "description": "Create content from persona memory/context without ingestion.",
         "source_types": ["atelie_goal"],
         "tools": ["reasoner"],
+    },
+    "atelier_talk_from_memory": {
+        "label": "Atelier talk from memory",
+        "description": "Generate a short talk/class with topics using persona memory profile then reasoner synthesis.",
+        "source_types": ["atelie_talk_goal"],
+        "tools": ["memory_profile", "reasoner"],
     },
     "atelier_content_refinement": {
         "label": "Atelier content refinement",
@@ -135,6 +147,8 @@ def build_ingest_steps_for_pipeline(
             steps.append(_step(tool, f"Formatar conteúdo: {fname}", "Converte conteúdo bruto em markdown estruturado.", {"batch_id": "{batch_id}", "item_index": "0", "persona": persona}, "md_file", depends))
         elif tool == "interpreter":
             steps.append(_step(tool, f"Interpretar markdown: {fname}", "Enriquece metadados e interpretação do markdown.", {"file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0", "persona": persona}, "md_file", depends))
+        elif tool == "persona_memory_sync":
+            steps.append(_step(tool, f"Sincronizar memória da persona: {fname}", "Registra aprendizado no personas/<persona>.md e reindexa arquivo da persona.", {"persona": persona, "file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0"}, "persona_memory", depends))
         elif tool == "ingestor":
             steps.append(_step(tool, f"Indexar na memória: {fname}", "Indexa o conteúdo final na coleção da persona.", {"file": "{md_file}", "collection": persona, "batch_id": "{batch_id}"}, "indexed_chunks", depends))
         last_idx = current

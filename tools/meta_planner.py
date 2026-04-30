@@ -33,6 +33,7 @@ from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pipeline_library import (
+    PIPELINE_COLLECTION,
     build_ingest_steps_for_pipeline,
     infer_pipeline_name_from_source,
     pipeline_collection_as_prompt_block,
@@ -316,7 +317,7 @@ def _sanitize_planned_steps(
 ) -> list[dict[str, Any]]:
     """Limpa steps inválidos do LLM para evitar erros no executor."""
     banned = {"meta_planner", "planner", "intent_parser", "tool_registry"}
-    ingest_tools = {"uploader", "downloader", "transcriber", "formatter", "ingestor"}
+    ingest_tools = {"uploader", "downloader", "transcriber", "formatter", "persona_memory_sync", "ingestor"}
     atelie_blocked = ingest_tools | {"playlist_extractor"}
 
     cleaned: list[dict[str, Any]] = []
@@ -439,6 +440,20 @@ def _is_atelier_generation_goal(goal: str) -> bool:
     ])
 
 
+def _is_atelier_talk_goal(goal: str) -> bool:
+    g = (goal or "").lower()
+    has_talk = any(k in g for k in ["palestra", "aula", "3 tópicos", "3 topicos", "tópicos", "topicos"])
+    has_memory = any(k in g for k in ["memória", "memoria", "boa nova", "na sua memória", "na memoria"])
+    return has_talk and has_memory
+
+
+def _is_memory_overview_goal(goal: str) -> bool:
+    g = (goal or "").lower()
+    has_memory = any(k in g for k in ["memória", "memoria", "o que sabe", "tudo que", "tudo o que"])
+    has_summary = any(k in g for k in ["resumo", "resumir", "categorias", "panorama", "lista"])
+    return has_memory and has_summary
+
+
 def _build_atelier_default_steps(goal: str, persona: str) -> list[dict[str, Any]]:
     return [
         {
@@ -462,6 +477,150 @@ def _build_atelier_default_steps(goal: str, persona: str) -> list[dict[str, Any]
             "status": "pending",
         },
     ]
+
+
+def _build_atelier_memory_overview_steps(goal: str, persona: str) -> list[dict[str, Any]]:
+    q = ""
+    g = (goal or "").lower()
+    if "sobre " in g:
+        q = (goal.split("sobre", 1)[1] or "").strip()
+    return [
+        {
+            "step": 0,
+            "title": "Mapear categorias da memória",
+            "tool": "memory_profile",
+            "description": "Levanta categorias, contagens e exemplos do que já foi treinado na persona",
+            "cli_args": {"persona": persona, "query": q},
+            "produces": "memory_profile",
+            "depends_on": [],
+            "status": "pending",
+        },
+        {
+            "step": 1,
+            "title": "Gerar resumo final da memória",
+            "tool": "reasoner",
+            "description": "Produz resposta final com categorias, contagem e exemplos com base no perfil da memória",
+            "cli_args": {
+                "persona": persona,
+                "question": "Com base neste perfil da memória, gere uma lista de categorias com contagem e exemplos: {memory_profile_prompt}",
+            },
+            "produces": "content_draft",
+            "depends_on": [0],
+            "status": "pending",
+        },
+    ]
+
+
+def _build_atelier_talk_steps(goal: str, persona: str) -> list[dict[str, Any]]:
+    q = ""
+    g = (goal or "").lower()
+    if "sobre " in g:
+        q = (goal.split("sobre", 1)[1] or "").strip()
+    return [
+        {
+            "step": 0,
+            "title": "Mapear memória relevante para a palestra",
+            "tool": "memory_profile",
+            "description": "Levanta categorias e exemplos para fundamentar a fala da persona",
+            "cli_args": {"persona": persona, "query": q},
+            "produces": "memory_profile",
+            "depends_on": [],
+            "status": "pending",
+        },
+        {
+            "step": 1,
+            "title": "Gerar palestra curta com 3 tópicos",
+            "tool": "reasoner",
+            "description": "Cria palestra em tom da persona com base na memória e no perfil levantado",
+            "cli_args": {
+                "persona": persona,
+                "question": "Com base no perfil da memória abaixo, escreva uma pequena palestra com 3 tópicos em tom da persona: {memory_profile_prompt}. Pedido do usuário: " + goal,
+            },
+            "produces": "content_draft",
+            "depends_on": [0],
+            "status": "pending",
+        },
+    ]
+
+
+def _build_steps_for_named_pipeline(pipeline_name: str, goal: str, persona: str) -> list[dict[str, Any]]:
+    """Build non-ingest steps from a known pipeline name."""
+    if pipeline_name == "atelier_talk_from_memory":
+        return _build_atelier_talk_steps(goal, persona)
+    if pipeline_name == "atelier_memory_overview":
+        return _build_atelier_memory_overview_steps(goal, persona)
+    if pipeline_name in {"atelier_content_generation", "atelier_content_refinement"}:
+        return _build_atelier_default_steps(goal, persona)
+    return []
+
+
+def _pipeline_options_for_room(room: str, goal: str) -> list[dict[str, str]]:
+    """Return likely pipeline options for human selection when planner is uncertain."""
+    options: list[str]
+    if room == "atelie":
+        if _is_atelier_talk_goal(goal):
+            options = ["atelier_talk_from_memory", "atelier_content_generation", "atelier_memory_overview"]
+        elif _is_memory_overview_goal(goal):
+            options = ["atelier_memory_overview", "atelier_content_generation", "atelier_talk_from_memory"]
+        else:
+            options = ["atelier_content_generation", "atelier_talk_from_memory", "atelier_memory_overview"]
+    elif room == "sala_de_aula":
+        options = ["local_media_ingest", "media_url_ingest", "local_document_ingest", "webpage_ingest"]
+    else:
+        options = []
+
+    out: list[dict[str, str]] = []
+    for name in options:
+        p = PIPELINE_COLLECTION.get(name)
+        if not p:
+            continue
+        out.append({
+            "name": name,
+            "label": str(p.get("label", name)),
+            "description": str(p.get("description", "")),
+        })
+    return out
+
+
+def _resolve_pipeline_choice(text: str, options: list[str]) -> str | None:
+    """Resolve pipeline selection from free text: by name or ordinal number."""
+    msg = (text or "").strip().lower()
+    if not msg or not options:
+        return None
+
+    for name in options:
+        if name.lower() in msg:
+            return name
+
+    m = re.search(r"\b(\d{1,2})\b", msg)
+    if m:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < len(options):
+            return options[idx]
+    return None
+
+
+def _estimate_planning_confidence(
+    goal: str,
+    room: str,
+    default_pipeline_name: str,
+    steps: list[dict[str, Any]],
+    clarifications_needed: list[str],
+) -> tuple[str, str]:
+    """Estimate confidence for routing/plan quality using deterministic rules."""
+    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_memory_overview"} and len(steps) >= 2:
+        return "high", "canonical_pipeline_match"
+
+    if not steps:
+        return "low", "empty_plan"
+
+    if clarifications_needed:
+        return "low", "needs_clarification"
+
+    if room == "atelie" and _is_atelier_generation_goal(goal) and len(steps) >= 1:
+        return "medium", "creative_goal_with_steps"
+
+    return "medium", "default"
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +680,7 @@ Retorne SOMENTE um JSON valido neste formato:
 
 REGRAS POR AMBIENTE (context.room):
 - sala_de_aula: SOMENTE tools de ingestao (uploader, transcriber, formatter, interpreter, ingestor, downloader, source_classifier). NAO use coder, search, chat.
-- atelie: NUNCA use uploader/ingestor/transcriber para ingestao. Use coder, interpreter, source_classifier para criacao e assistencia.
+- atelie: NUNCA use uploader/ingestor/transcriber/formatter/persona_memory_sync para ingestao. Use reasoner, memory_profile, coder, interpreter, source_classifier para criacao e assistencia.
 - sala_de_debates: Crie planos de debate com multiplas personas. Pode usar qualquer tool de consulta mas NAO ingestao.
 - Se context.room nao estiver definido, siga o comportamento padrao.
 """
@@ -548,7 +707,7 @@ REGRAS CRITICAS:
 1. Se o resultado tiver "error" com "nao encontrada" ou "not found" → retorne ask com a descricao do problema. NUNCA injete tools que nao existem.
 2. Se o resultado tiver CLI usage/args error ("error: the following arguments are required") → retorne ask explicando que os argumentos estao incorretos.
 3. NAO invente ferramentas como debugger, dev_env_checker, dependency_installer — elas NAO existem.
-4. Injete novos steps SOMENTE com tools reais: uploader, transcriber, formatter, interpreter, ingestor, downloader, source_classifier.
+4. Injete novos steps SOMENTE com tools reais: uploader, transcriber, formatter, interpreter, persona_memory_sync, ingestor, downloader, source_classifier, memory_profile, reasoner, coder.
 5. Erros em steps anteriores NAO devem ser corrigidos injetando mais steps — use ask para informar o usuario.
 6. Se os steps restantes ja cobrem o pipeline necessario (ex: transcriber, formatter, interpreter, ingestor ja existem), retorne continue. NAO injete steps redundantes.
 7. Prefira sempre continue. Injete SOMENTE se realmente falta um step critico que nao existe nos steps restantes.
@@ -580,6 +739,7 @@ def initial_plan(
     room = str(context.get("room", ""))
     context_block = json.dumps(context, ensure_ascii=False, indent=2)
     default_steps: list[dict[str, Any]] = []
+    default_pipeline_name = ""
 
     # Debate: gera fluxo estruturado e pergunta pelas questões no início se faltarem.
     if room == "sala_de_debates":
@@ -644,13 +804,42 @@ def initial_plan(
             "created": datetime.now().isoformat(),
         }
 
-    # Guard rail: no Ateliê, para pedidos de criação/refino de conteúdo,
-    # aplica pipe padrão sem ingestão (pode ser complementada pelo planner).
-    if room == "atelie" and _is_atelier_generation_goal(goal):
-        default_steps = _build_atelier_default_steps(goal, persona)
+    # Guard rail universal: para pedido de panorama geral da memória,
+    # aplica pipe padrão de perfil de categorias + síntese (independente da sala atual).
+    if _is_memory_overview_goal(goal):
+        default_steps = _build_atelier_memory_overview_steps(goal, persona)
+        default_pipeline_name = "atelier_memory_overview"
         context = dict(context)
         context["default_pipeline"] = default_steps
-        context["default_pipeline_name"] = "atelier_content_generation"
+        context["default_pipeline_name"] = default_pipeline_name
+        context["default_pipeline_reason"] = (
+            "Pedido de resumo geral da memória; usar pipe-base de perfil de categorias + síntese final."
+        )
+        context_block = json.dumps(context, ensure_ascii=False, indent=2)
+        log("pipe-base de panorama geral de memória aplicada")
+
+    # Guard rail: no Ateliê, para palestras/aulas baseadas em memória,
+    # aplica pipe específica com perfil + síntese em tom da persona.
+    elif room == "atelie" and _is_atelier_talk_goal(goal):
+        default_steps = _build_atelier_talk_steps(goal, persona)
+        default_pipeline_name = "atelier_talk_from_memory"
+        context = dict(context)
+        context["default_pipeline"] = default_steps
+        context["default_pipeline_name"] = default_pipeline_name
+        context["default_pipeline_reason"] = (
+            "Pedido de palestra/aula no Ateliê; usar pipe-base de perfil de memória + reasoner."
+        )
+        context_block = json.dumps(context, ensure_ascii=False, indent=2)
+        log("pipe-base de palestra no ateliê aplicada")
+
+    # Guard rail: no Ateliê, para pedidos de criação/refino de conteúdo,
+    # aplica pipe padrão sem ingestão (pode ser complementada pelo planner).
+    elif room == "atelie" and _is_atelier_generation_goal(goal):
+        default_steps = _build_atelier_default_steps(goal, persona)
+        default_pipeline_name = "atelier_content_generation"
+        context = dict(context)
+        context["default_pipeline"] = default_steps
+        context["default_pipeline_name"] = default_pipeline_name
         context["default_pipeline_reason"] = (
             "Pedido criativo no Ateliê; usar pipe-base de geração sem ingestão."
         )
@@ -667,6 +856,7 @@ def initial_plan(
             pipeline_name = infer_pipeline_name_from_source(src)
             if pipeline_name:
                 default_steps = build_ingest_steps_for_pipeline(pipeline_name, src, persona, start_step=0)
+                default_pipeline_name = pipeline_name
             context = dict(context)
             context["default_pipeline"] = default_steps
             context["default_pipeline_name"] = pipeline_name
@@ -718,9 +908,57 @@ def initial_plan(
 
     _state = parsed.get("state", "running")
     _clarifs = parsed.get("clarifications_needed", [])
-    # Se houver perguntas pendentes, o estado precisa ser standby
+
+    # Quando já temos pipe canônica forte para o objetivo, não pausar por clarificação genérica.
+    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_memory_overview"} and steps and _clarifs:
+        log("clarificações ignoradas: pipe canônica forte disponível")
+        _clarifs = []
+
+    confidence_level, confidence_reason = _estimate_planning_confidence(
+        goal=goal,
+        room=room,
+        default_pipeline_name=default_pipeline_name,
+        steps=steps,
+        clarifications_needed=_clarifs,
+    )
+
+    suggested_pipeline = default_pipeline_name
+    if not suggested_pipeline and steps:
+        first_tool = str(steps[0].get("tool", ""))
+        if first_tool in {"memory_profile", "reasoner"}:
+            suggested_pipeline = "atelier_content_generation"
+        elif first_tool in {"uploader", "downloader"}:
+            suggested_pipeline = "media_url_ingest"
+
+    options = _pipeline_options_for_room(room, goal)
+    option_names = [o["name"] for o in options]
+
+    metadata: dict[str, Any] = {
+        "room": room,
+        "default_pipeline_name": default_pipeline_name,
+        "confidence": confidence_level,
+        "confidence_reason": confidence_reason,
+        "suggested_pipeline": suggested_pipeline,
+        "pipeline_options": option_names,
+    }
+
+    # Human-in-the-middle: só abre seleção quando confiança for baixa.
+    if confidence_level == "low" and option_names:
+        if (not steps) or (_clarifs and not default_pipeline_name):
+            selection_help = [
+                "Não ficou claro qual pipe usar. Escolha uma opção e responda: `usar pipe <nome>` ou `opção <número>`."
+            ]
+            for i, opt in enumerate(options, start=1):
+                selection_help.append(f"{i}. {opt['name']} — {opt['description']}")
+            _clarifs = selection_help
+            _state = "standby"
+
+    # Se houver perguntas pendentes, o estado precisa ser standby.
+    # Sem pendências e com steps executáveis, evita permanecer em standby indevidamente.
     if _clarifs:
         _state = "standby"
+    elif steps and _state == "standby":
+        _state = "running"
     log(f"plano gerado: {plan_id} state={_state} steps={len(steps)} clarifications={len(_clarifs)}")
     for i, s in enumerate(steps):
         log(f"  step[{i}] tool={s.get('tool','?')} title={s.get('title','')[:50]}")
@@ -736,6 +974,7 @@ def initial_plan(
         "reasoning": parsed.get("reasoning", "") or context.get("default_pipeline_reason", ""),
         "clarifications_needed": _clarifs,
         "steps": steps,
+        "metadata": metadata,
         "created": datetime.now().isoformat(),
     }
 
@@ -856,6 +1095,46 @@ def resume_plan(
         log(f"plano de debate retomado: {plan_id}, steps={len(steps)}")
         return updated_data
 
+    # Human-in-the-middle: seleção de pipe quando plano ficou em standby por incerteza.
+    pipeline_options = [str(x) for x in (metadata.get("pipeline_options") or []) if str(x).strip()]
+    if pipeline_options and not sources and context_note:
+        selected = _resolve_pipeline_choice(context_note, pipeline_options)
+        if not selected:
+            options_text = "\n".join(f"{i}. {name}" for i, name in enumerate(pipeline_options, start=1))
+            question = (
+                "Escolha a pipe para continuar. Responda com `usar pipe <nome>` ou `opção <número>`:\n"
+                + options_text
+            )
+            updated = update_plan_state(plan_id, persona, "standby", pending_reason=question, sources_received=sources)
+            import yaml
+            plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+            updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+            updated_data["pending_reason"] = question
+            plan_file.write_text(
+                yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            return updated_data
+
+        selected_steps = _build_steps_for_named_pipeline(selected, str(plan.get("goal") or ""), persona)
+        if selected_steps:
+            updated = update_plan_state(plan_id, persona, "resuming", sources_received=sources)
+            import yaml
+            plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+            updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+            updated_data["steps"] = selected_steps
+            updated_data["state"] = "resuming"
+            updated_data["sources_received"] = sources
+            updated_data["pending_reason"] = ""
+            updated_data.setdefault("metadata", {})["selected_pipeline"] = selected
+            updated_data.setdefault("metadata", {})["pipeline_options"] = []
+            plan_file.write_text(
+                yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            log(f"plano retomado por seleção humana de pipe: {plan_id}, pipeline={selected}")
+            return updated_data
+
     # cli_args corretos para cada tool do pipeline de ingestao
     def _tool_cli_args(tool_name: str, source_path: str, persona: str) -> dict[str, Any]:
         """Retorna cli_args corretos para cada tool do pipeline."""
@@ -864,6 +1143,7 @@ def resume_plan(
             "transcriber":       {"input": "{downloaded_file}", "persona": persona},
             "formatter":         {"batch_id": "{batch_id}", "item_index": "0", "persona": persona},
             "interpreter":       {"file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0", "persona": persona},
+            "persona_memory_sync": {"persona": persona, "file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0"},
             "ingestor":          {"file": "{md_file}", "collection": persona, "batch_id": "{batch_id}"},
             "downloader":        {"url": source_path, "persona": persona},
             "source_classifier": {"text": source_path},
@@ -876,7 +1156,7 @@ def resume_plan(
     _TOOL_LABELS: dict[str, str] = {
         "uploader": "Upload", "downloader": "Download",
         "transcriber": "Transcrever", "formatter": "Formatar",
-        "interpreter": "Interpretar", "ingestor": "Indexar",
+        "interpreter": "Interpretar", "persona_memory_sync": "Memória da Persona", "ingestor": "Indexar",
         "source_classifier": "Classificar",
     }
 
@@ -914,7 +1194,7 @@ def resume_plan(
         })
 
     # Tools que compõem o pipeline de ingestão — sempre substituídas pelos ingest_steps
-    _PIPELINE_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor", "context_note"}
+    _PIPELINE_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "persona_memory_sync", "ingestor", "context_note"}
     _INVALID_META_TOOLS = {"meta_planner", "meta_planner.py", "planner", "planner.py", "intent_parser", "tool_registry"}
 
     # Remove steps pendentes que fazem parte do pipeline de ingestão (são substituídos
@@ -925,8 +1205,10 @@ def resume_plan(
             return True
         if s.get("tool") in _PIPELINE_TOOLS:
             return True
+        # Mantém placeholders de contexto em {chave} para resolução no executor
+        # (ex.: {memory_profile_prompt}); descarta apenas placeholders literais em <...>.
         return any(
-            isinstance(v, str) and bool(_re.search(r"[<{][^>}]+[>}]", v))
+            isinstance(v, str) and bool(_re.search(r"<[^>]+>", v))
             for v in s.get("cli_args", {}).values()
         )
     existing_steps = plan.get("steps", [])

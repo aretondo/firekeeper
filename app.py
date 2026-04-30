@@ -90,6 +90,24 @@ _DEFAULTS: dict = {
     "debate_reply_depth": 1,
     "debate_questions_text": "",
 }
+
+_ROOMS_UI = {
+    "sala_de_aula": {
+        "label": "🎓 Sala de Aula",
+        "title": "Sala de Aula",
+        "description": "Treinamento e ingestão de dados",
+    },
+    "atelie": {
+        "label": "🎨 Atelier",
+        "title": "Atelier",
+        "description": "Criação e assistência — sem ingestão",
+    },
+    "sala_de_debates": {
+        "label": "💬 Sala de Debates",
+        "title": "Sala de Debates",
+        "description": "Debates entre personas",
+    },
+}
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
@@ -239,6 +257,18 @@ def _build_tools_trace_markdown(steps_run: list[dict], status: str = "") -> str:
 def _publish_execution_trace_in_chat(exec_result: dict) -> None:
     steps_run = exec_result.get("steps_run", []) or []
     md = _build_tools_trace_markdown(steps_run, status=exec_result.get("status", ""))
+    _audit = exec_result.get("auto_remediation_audit", []) or []
+    if _audit:
+        audit_lines = ["", "**Auto-remediação (coder/sandbox):**"]
+        for a in _audit:
+            status = a.get("retry_status") or a.get("coder_status") or "?"
+            tool = a.get("tool", "?")
+            attempt = a.get("attempt", "?")
+            info = a.get("sandbox_file") or a.get("retry_error") or a.get("coder_error") or ""
+            audit_lines.append(f"- step={a.get('step', '?')} tool={tool} tentativa={attempt} status={status}")
+            if info:
+                audit_lines.append(f"  - detalhe: {str(info)[:180]}")
+        md = (md + "\n" + "\n".join(audit_lines)).strip()
     if not md:
         return
     chat_add(
@@ -1151,19 +1181,14 @@ with st.sidebar:
     st.divider()
 
     # Seletor de ambiente
-    _ROOMS = {
-        "sala_de_aula":    ("🎓 Sala de Aula",    "Treinamento e ingestão de dados"),
-        "atelie":          ("🎨 Ateliê",           "Criação e assistência — sem ingestão"),
-        "sala_de_debates": ("💬 Sala de Debates",  "Debates entre personas"),
-    }
-    _room_keys = list(_ROOMS.keys())
-    _room_labels = [v[0] for v in _ROOMS.values()]
+    _room_keys = list(_ROOMS_UI.keys())
+    _room_labels = [v["label"] for v in _ROOMS_UI.values()]
     _cur_room = st.session_state.get("active_room", "sala_de_aula")
     _room_idx = _room_keys.index(_cur_room) if _cur_room in _room_keys else 0
     _sel_room = st.selectbox(
         "Ambiente",
         options=_room_keys,
-        format_func=lambda k: _ROOMS[k][0],
+        format_func=lambda k: _ROOMS_UI[k]["label"],
         index=_room_idx,
         key="room_selector",
         label_visibility="visible",
@@ -1172,7 +1197,7 @@ with st.sidebar:
         st.session_state.active_room = _sel_room
         st.session_state.chat_history = []  # limpa chat ao trocar de sala
         st.rerun()
-    st.caption(_ROOMS[_sel_room][1])
+    st.caption(_ROOMS_UI[_sel_room]["description"])
 
     # Seletor de personas para debate (apenas na Sala de Debates)
     if _sel_room == "sala_de_debates" and persona_names:
@@ -1535,6 +1560,12 @@ with col_chat:
 # ---------------------------------------------------------------------------
 
 with col_chat:
+    _chat_room = st.session_state.get("active_room", "sala_de_aula")
+    _chat_room_ui = _ROOMS_UI.get(_chat_room, _ROOMS_UI["sala_de_aula"])
+    st.subheader(_chat_room_ui["label"])
+    st.caption(f"Ambiente atual: {_chat_room_ui['title']}")
+    st.divider()
+
     for idx, msg in enumerate(st.session_state.chat_history):
         with st.chat_message(msg["role"]):
             st.markdown(msg["text"])
@@ -1772,17 +1803,43 @@ _INGEST_ACTIONS = {"teach"}
 # (permite "unknown" e requests sem fontes passarem — serão redirecionados pelo planner)
 _has_real_sources = bool(url) or bool(intent.get("detected_sources", []))
 
+_looks_creative_request = bool(re.search(
+    r"\b(palestra|aula|roteiro|script|escreva|crie|criar|texto|topicos|t[oó]picos|resumo|resuma)\b",
+    user_input,
+    flags=re.IGNORECASE,
+))
+
+# Ateliê: corrige intent equivocada para fluxo de criação por memória
+# quando não há fonte real de ingestão.
+if (
+    _active_room == "atelie"
+    and not _has_real_sources
+    and _looks_creative_request
+):
+    if action in {"teach", "unknown", "create_persona"}:
+        action = "ask"
+        intent["action"] = "ask"
+        intent["question"] = user_input
+        intent["goal"] = user_input
+    intent["requires_plan"] = True
+    constraints = intent.get("constraints", []) or []
+    if "canonical_pipeline_first" not in constraints:
+        constraints.append("canonical_pipeline_first")
+    if "atelier_creation_from_memory" not in constraints:
+        constraints.append("atelier_creation_from_memory")
+    intent["constraints"] = constraints
+
 if _active_room == "sala_de_aula" and action not in _INGEST_ACTIONS and action != "unknown" and _has_real_sources:
     chat_add("assistant", (
         f"🎓 **Sala de Aula** — aqui só treino/ingestão de dados para a persona.\n\n"
-        f"Mude para **Ateliê** ou **Sala de Debates** para esse tipo de ação."
+        f"Mude para **Atelier** ou **Sala de Debates** para esse tipo de ação."
     ))
     st.rerun()
 
 # Ateliê: bloqueia ingestão APENAS se houver arquivos/URLs reais para ingerir
 if _active_room == "atelie" and action in _INGEST_ACTIONS and _has_real_sources:
     chat_add("assistant", (
-        "🎨 **Ateliê** — aqui não há ingestão de dados.\n\n"
+        "🎨 **Atelier** — aqui não há ingestão de dados.\n\n"
         "Para treinar a persona com novos arquivos, vá para a **Sala de Aula**."
     ))
     st.rerun()
@@ -1902,10 +1959,33 @@ if _is_standby_routing:
                 _debate_msg += f"\n\n📝 Debate salvo em: `{_debate_file}`"
             if _debate_preview:
                 _debate_msg += f"\n\n**Síntese:** {_debate_preview}"
-            chat_add(
-                "assistant",
-                _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}." + _debate_msg,
-            )
+            
+            # For Ateliê queries (reasoner), display answer + sources instead of chunks
+            _answer = (_res_exec_result.get("answer") or "").strip()
+            _sources = _res_exec_result.get("sources", [])
+            _mem_categories = _res_exec_result.get("memory_categories", []) or []
+            if _mem_categories:
+                _cat_lines = ["📚 **Panorama da memória (categorias):**"]
+                for _c in _mem_categories[:12]:
+                    _name = _c.get("name", "?")
+                    _count = _c.get("count", 0)
+                    _ex = ", ".join((_c.get("examples") or [])[:2])
+                    _cat_lines.append(f"- {_name}: {_count} item(ns)" + (f". Ex.: {_ex}" if _ex else ""))
+                chat_add("assistant", "\n".join(_cat_lines))
+            if _answer:
+                # Memory/reasoning query — display answer + sources
+                _answer_msg = f"\n\n{_answer}"
+                chat_add(
+                    "assistant",
+                    _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s).{_answer_msg}",
+                    sources=_sources if _sources else None,
+                )
+            else:
+                # Regular ingestion pipeline — display chunk count
+                chat_add(
+                    "assistant",
+                    _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}." + _debate_msg,
+                )
             _publish_execution_trace_in_chat(_res_exec_result)
             if _debate_file:
                 _publish_debate_in_chat(_debate_file)
@@ -1962,9 +2042,28 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         # Sinaliza ao selectbox para se auto-selecionar no próximo render
         st.session_state["_new_plan_select"] = _new_plan_id
         st.session_state.pop("exec_plan_selector", None)
+        _plan_meta = _new_plan.get("metadata", {}) or {}
         _clarifs = _new_plan.get("clarifications_needed", [])
         _steps_preview = [s.get("title", s.get("tool", "?")) for s in _new_plan.get("steps", [])[:5]]
         _reply = f"🧠 **Plano criado:** `{_new_plan_id}`\n\n"
+        if _active_room == "atelie":
+            _confidence = str(_plan_meta.get("confidence", "")).strip()
+            _confidence_reason = str(_plan_meta.get("confidence_reason", "")).strip()
+            _suggested_pipe = str(_plan_meta.get("suggested_pipeline", "")).strip()
+            _pipe_options = [str(p).strip() for p in (_plan_meta.get("pipeline_options") or []) if str(p).strip()]
+            if _suggested_pipe or _pipe_options:
+                _reply += "**Pipe sugerida x alternativas (Atelier):**\n"
+                if _suggested_pipe:
+                    _reply += f"- Sugerida: `{_suggested_pipe}`"
+                    if _confidence:
+                        _reply += f" (confiança: **{_confidence}**)"
+                    _reply += "\n"
+                if _confidence_reason:
+                    _reply += f"- Motivo da confiança: `{_confidence_reason}`\n"
+                _alts = [p for p in _pipe_options if p != _suggested_pipe][:3]
+                if _alts:
+                    _reply += "- Alternativas: " + ", ".join(f"`{p}`" for p in _alts) + "\n"
+                _reply += "\n"
         if _steps_preview:
             _reply += "**Steps planejados:**\n" + "\n".join(f"- {t}" for t in _steps_preview)
             if len(_new_plan.get("steps", [])) > 5:
@@ -2026,10 +2125,29 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     _debate_msg += f"\n\n📝 Debate salvo em: `{_debate_file}`"
                 if _debate_preview:
                     _debate_msg += f"\n\n**Síntese:** {_debate_preview}"
-                chat_add(
-                    "assistant",
-                    f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}." + _debate_msg,
-                )
+                _answer = (_exec_result.get("answer") or "").strip()
+                _sources = _exec_result.get("sources", [])
+                _mem_categories = _exec_result.get("memory_categories", []) or []
+                if _mem_categories:
+                    _cat_lines = ["📚 **Panorama da memória (categorias):**"]
+                    for _c in _mem_categories[:12]:
+                        _name = _c.get("name", "?")
+                        _count = _c.get("count", 0)
+                        _ex = ", ".join((_c.get("examples") or [])[:2])
+                        _cat_lines.append(f"- {_name}: {_count} item(ns)" + (f". Ex.: {_ex}" if _ex else ""))
+                    chat_add("assistant", "\n".join(_cat_lines))
+
+                if _answer:
+                    chat_add(
+                        "assistant",
+                        f"✅ **Plano concluído!** {_n_steps} step(s) executado(s).\n\n{_answer}",
+                        sources=_sources if _sources else None,
+                    )
+                else:
+                    chat_add(
+                        "assistant",
+                        f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}." + _debate_msg,
+                    )
                 _publish_execution_trace_in_chat(_exec_result)
                 if _debate_file:
                     _publish_debate_in_chat(_debate_file)

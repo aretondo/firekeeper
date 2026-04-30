@@ -91,7 +91,8 @@ REJECT_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 CREATE_PERSONA_KEYWORDS = re.compile(
-    r"\b(cria|criar|nova|novo|adiciona|adicione|cadastra|cadastre)\b.{0,30}\b(persona|assistente|agente)\b",
+    r"(?:\b(cria|criar|crie|adiciona|adicione|cadastra|cadastre)\b.{0,30}\b(persona|assistente|agente)\b)"
+    r"|(?:^\s*(nova|novo)\s+(persona|assistente|agente)\b)",
     re.IGNORECASE,
 )
 SEARCH_WEB_KEYWORDS = re.compile(
@@ -146,9 +147,28 @@ DETAIL_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+ATELIER_CREATIVE_KEYWORDS = re.compile(
+    r"\b(palestra|aula|roteiro|script|escreva|crie|criar|texto|topicos|t[oó]picos|resuma|resumo)\b",
+    re.IGNORECASE,
+)
+
+PERSONA_CREATION_EXPLICIT = re.compile(
+    r"(?:\b(cria|criar|crie|adiciona|adicione|cadastra|cadastre)\b.{0,30}\b(persona|assistente|agente)\b)"
+    r"|(?:^\s*(nova|novo)\s+(persona|assistente|agente)\b)",
+    re.IGNORECASE,
+)
+
 # Detecta perguntas sobre o que foi guardado/salvo na memória (intent summarize_memory)
 SUMMARIZE_KEYWORDS = re.compile(
     r"\b(o que (você|vc|tu) guardou|o que foi (guardado|salvo)|o que (você|vc) salvou|oq vc guardou|o que voce guardou|o que você guardou)\b",
+    re.IGNORECASE,
+)
+
+MEMORY_OVERVIEW_HINTS = re.compile(
+    r"\b(resumo\s+de\s+tudo|tudo\s+que\s+(?:ele|ela|vc|você)\s+sabe|"
+    r"categorias?\s+do\s+que\s+tem\s+na\s+mem[oó]ria|panorama\s+da\s+mem[oó]ria|"
+    r"busca\s+geral\s+na\s+mem[oó]ria|o\s+que\s+tem\s+na\s+mem[oó]ria|"
+    r"busc(?:a|ar)\b.{0,30}\bmem[oó]ria|procura\b.{0,30}\bmem[oó]ria)\b",
     re.IGNORECASE,
 )
 
@@ -326,6 +346,20 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
     """Ensure required fields exist for each action after LLM response."""
     action = result.get("action", "unknown")
 
+    # Override: pedidos criativos não são criação de persona.
+    if action == "create_persona":
+        looks_creative = bool(ATELIER_CREATIVE_KEYWORDS.search(message or ""))
+        explicit_persona_creation = bool(PERSONA_CREATION_EXPLICIT.search(message or ""))
+        if looks_creative and not explicit_persona_creation:
+            detail = "detailed" if DETAIL_KEYWORDS.search(message) else "normal"
+            return {
+                "action": "ask",
+                "persona": result.get("persona", ""),
+                "question": message.strip(),
+                "detail_level": detail,
+                "source": "llm_override_creative_not_persona",
+            }
+
     # Override: se o LLM retornou search_web mas o usuário pediu só memória → ask
     if action == "search_web" and MEMORY_ONLY_KEYWORDS.search(message):
         query = result.get("query") or message.strip()
@@ -370,6 +404,15 @@ def _validate_llm_result(result: dict[str, Any], message: str) -> dict[str, Any]
                 result["local_files"] = True
                 result.setdefault("persona", "")
                 result.setdefault("note", "")
+            elif ATELIER_CREATIVE_KEYWORDS.search(message):
+                detail = "detailed" if DETAIL_KEYWORDS.search(message) else "normal"
+                return {
+                    "action": "ask",
+                    "persona": result.get("persona", ""),
+                    "question": message.strip(),
+                    "detail_level": detail,
+                    "source": "llm_override_creative_not_teach",
+                }
             else:
                 return {
                     "action": "unknown",
@@ -474,8 +517,15 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
     if persona_hint and "persona" not in entities:
         entities["persona"] = persona_hint
 
+    _msg_low = (message or "").lower()
+    _has_mem = any(k in _msg_low for k in ["memória", "memoria", "memórias", "memorias"])
+    _has_overview_intent = any(k in _msg_low for k in ["categoria", "categorias", "resumo", "panorama", "busca", "procur"])
+    memory_overview_request = bool(MEMORY_OVERVIEW_HINTS.search(message or "")) or (_has_mem and _has_overview_intent)
+
     # requires_plan
-    if action in _PLAN_NOT_REQUIRED_ACTIONS:
+    if action in {"summarize_memory", "ask", "list"} and memory_overview_request:
+        requires_plan = True
+    elif action in _PLAN_NOT_REQUIRED_ACTIONS:
         requires_plan = False
     elif action in _PLAN_REQUIRED_ACTIONS:
         # teach com arquivos locais → sempre precisa de plano (upload step + ingestão)
@@ -500,6 +550,11 @@ def _enrich(result: dict[str, Any], message: str, persona_hint: str | None) -> d
     result.setdefault("entities", entities)
     result.setdefault("context", "")
     result.setdefault("constraints", [])
+    if action in {"summarize_memory", "ask", "list"} and memory_overview_request:
+        if "canonical_pipeline_first" not in result["constraints"]:
+            result["constraints"].append("canonical_pipeline_first")
+        if "memory_overview_pipeline" not in result["constraints"]:
+            result["constraints"].append("memory_overview_pipeline")
     # detected_sources: URLs da mensagem + marcador de arquivos locais pendentes
     detected_sources: list[str] = list(urls)
     if result.get("local_files"):
