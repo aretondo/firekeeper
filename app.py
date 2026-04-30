@@ -70,6 +70,8 @@ _DEFAULTS: dict = {
     # Modais
     "show_memories_modal": False,
     "show_batches_modal": False,
+    "show_debate_modal": False,
+    "active_debate_file": "",
     # Reprocess action disparado pelo modal de batches
     "_batch_reprocess": None,
     # ---- Agentic pipeline (meta_planner) ----
@@ -81,6 +83,10 @@ _DEFAULTS: dict = {
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
     "debate_personas": [],          # personas selecionadas para debate
+    "debate_topology": "all_to_all",
+    "debate_rounds": 3,
+    "debate_reply_depth": 1,
+    "debate_questions_text": "",
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -142,6 +148,44 @@ def _reload_plan_from_store(plan_id: str, persona: str) -> dict:
         return updated
     except Exception:
         return st.session_state.open_plans.get(plan_id, {})
+
+
+def _load_debate_markdown(path_str: str) -> str:
+    try:
+        p = Path(path_str)
+        if p.exists() and p.is_file():
+            return p.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return ""
+
+
+def _list_saved_debates() -> list[Path]:
+    debates_dir = ROOT / "data" / "debates"
+    if not debates_dir.exists():
+        return []
+    files = [p for p in debates_dir.glob("*.md") if p.is_file()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def _publish_debate_in_chat(path_str: str) -> None:
+    content = _load_debate_markdown(path_str)
+    if not content:
+        return
+    preview = content[:1200].strip()
+    if len(content) > 1200:
+        preview += "\n\n_(conteúdo truncado no preview)_"
+    chat_add(
+        "assistant",
+        "🗂️ **Debate completo**\n\n"
+        + f"Arquivo: `{path_str}`\n\n"
+        + preview,
+        meta={
+            "collapsible_markdown": content,
+            "collapsible_label": "Expandir debate completo",
+        },
+    )
 
 
 def run_tool(*args: str, timeout: int = 300) -> dict:
@@ -657,7 +701,7 @@ def prepare_upload_batch(persona: str, uploaded_file, progress_status) -> dict:
     }
 
 
-def chat_add(role: str, text: str, sources: list[dict] | None = None) -> None:
+def chat_add(role: str, text: str, sources: list[dict] | None = None, meta: dict | None = None) -> None:
     """Adiciona mensagem ao histórico de chat.
 
     Args:
@@ -668,6 +712,8 @@ def chat_add(role: str, text: str, sources: list[dict] | None = None) -> None:
     msg = {"role": role, "text": text}
     if sources:
         msg["sources"] = sources
+    if meta:
+        msg.update(meta)
     st.session_state.chat_history.append(msg)
 
 
@@ -1075,7 +1121,48 @@ with st.sidebar:
                     ([persona_names[0]] if persona_names else []),
             key="debate_personas_selector",
         )
-        st.session_state["debate_personas"] = _debate_sel
+        st.session_state["debate_personas"] = _debate_sel[:3]
+
+        _debate_topology = st.selectbox(
+            "🔀 Dinâmica",
+            options=["all_to_all", "random"],
+            index=0 if st.session_state.get("debate_topology", "all_to_all") == "all_to_all" else 1,
+            format_func=lambda v: "Todos respondem a todos" if v == "all_to_all" else "Aleatório a cada rodada",
+            key="debate_topology_selector",
+        )
+        st.session_state["debate_topology"] = _debate_topology
+
+        _debate_rounds = st.number_input(
+            "❓ Quantidade de perguntas (1-10)",
+            min_value=1,
+            max_value=10,
+            value=int(st.session_state.get("debate_rounds", 3)),
+            step=1,
+            key="debate_rounds_input",
+        )
+        st.session_state["debate_rounds"] = int(_debate_rounds)
+
+        _max_depth = 2 if len(st.session_state["debate_personas"]) <= 2 else 1
+        _depth_options = list(range(_max_depth + 1))
+        _depth_labels = {0: "Sem réplica", 1: "Até réplicas", 2: "Até tréplicas"}
+        _current_depth = min(int(st.session_state.get("debate_reply_depth", 1)), _max_depth)
+        _depth = st.selectbox(
+            "🗣️ Profundidade",
+            options=_depth_options,
+            index=_depth_options.index(_current_depth),
+            format_func=lambda v: _depth_labels.get(v, str(v)),
+            key="debate_reply_depth_selector",
+        )
+        st.session_state["debate_reply_depth"] = int(_depth)
+
+        _questions_text = st.text_area(
+            "📝 Perguntas do debate",
+            value=st.session_state.get("debate_questions_text", ""),
+            height=140,
+            placeholder="Uma pergunta por linha. Se deixar vazio, o planner pedirá no início do debate.",
+            key="debate_questions_textarea",
+        )
+        st.session_state["debate_questions_text"] = _questions_text
 
     st.divider()
 
@@ -1171,6 +1258,11 @@ if st.session_state.get("_batch_reprocess"):
 
 col_chat, col_exec = st.columns([2, 1])
 
+# Modal de debate: abrir no ciclo principal (fora da sidebar) para resposta imediata ao clique
+if st.session_state.get("show_debate_modal") and st.session_state.get("active_debate_file"):
+    st.session_state.show_debate_modal = False
+    debate_modal(st.session_state.get("active_debate_file", ""))
+
 with col_exec:
     # Título com botão apagar plano
     _hdr_col, _del_col = st.columns([5, 1])
@@ -1183,9 +1275,10 @@ with col_exec:
             if st.button("🗑", key="btn_delete_plan", help="Apagar este plano"):
                 # Remove do session_state e do plan_store (muda state para 'cancelled')
                 try:
+                    _plan_persona = _open_plans[_active_plan_id].get("persona") or st.session_state.active_persona
                     sys.path.insert(0, str(TOOLS_DIR))
                     from plan_store import update_plan_state as _ups
-                    _ups(_active_plan_id, st.session_state.active_persona, "cancelled")
+                    _ups(_active_plan_id, _plan_persona, "cancelled")
                 except Exception:
                     pass
                 del st.session_state.open_plans[_active_plan_id]
@@ -1194,6 +1287,17 @@ with col_exec:
                     if st.session_state.open_plans else None
                 )
                 st.rerun()
+
+
+@st.dialog("📝 Debate", width="large")
+def debate_modal(file_path: str) -> None:
+    p = Path(file_path)
+    if not p.exists() or not p.is_file():
+        st.error(f"Arquivo não encontrado: {file_path}")
+        return
+    content = p.read_text(encoding="utf-8")
+    st.caption(str(p))
+    st.markdown(content)
 
     # Selectbox de planos — sempre visível
     _open_plans = st.session_state.get("open_plans", {})
@@ -1209,16 +1313,28 @@ with col_exec:
         _cur_pid = _force_pid
         st.session_state.active_plan_id = _force_pid
     _cur_idx = _plan_ids.index(_cur_pid) if _cur_pid in _plan_ids else 0
-    # Injeta diretamente o índice no widget para forçar seleção
-    st.session_state["exec_plan_selector"] = _cur_idx
-    _sel_idx = st.selectbox(
-        "Plano ativo",
-        options=range(len(_plan_options)),
-        format_func=lambda i: _plan_options[i],
-        index=_cur_idx,
-        label_visibility="collapsed",
-        key="exec_plan_selector",
-    )
+    # Evita warning do Streamlit: não setar Session State e index no mesmo render
+    if "exec_plan_selector" not in st.session_state:
+        st.session_state["exec_plan_selector"] = _cur_idx
+    elif _force_pid and _force_pid in _plan_ids:
+        st.session_state["exec_plan_selector"] = _cur_idx
+    if "exec_plan_selector" in st.session_state:
+        _sel_idx = st.selectbox(
+            "Plano ativo",
+            options=range(len(_plan_options)),
+            format_func=lambda i: _plan_options[i],
+            label_visibility="collapsed",
+            key="exec_plan_selector",
+        )
+    else:
+        _sel_idx = st.selectbox(
+            "Plano ativo",
+            options=range(len(_plan_options)),
+            format_func=lambda i: _plan_options[i],
+            index=_cur_idx,
+            label_visibility="collapsed",
+            key="exec_plan_selector",
+        )
     if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
         st.session_state.active_plan_id = _plan_ids[_sel_idx]
         st.session_state.chat_history = []  # limpa chat ao trocar de plano
@@ -1240,6 +1356,28 @@ with col_exec:
                 _si = {"pending": "⏳", "done": "✅", "error": "❌",
                        "running": "⚙️", "skipped": "⏭️"}.get(_s.get("status", "pending"), "⏳")
                 st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
+            _debate_file = _plan.get("debate_file", "")
+            if _debate_file:
+                st.caption(f"📝 {_debate_file}")
+                _db_col_open, _db_col_down = st.columns(2)
+                with _db_col_open:
+                    if st.button("Abrir Debate", key=f"open_debate_{_active_plan_id}"):
+                        st.session_state.active_debate_file = _debate_file
+                        st.session_state.show_debate_modal = True
+                        st.rerun()
+                with _db_col_down:
+                    try:
+                        _db_bytes = Path(_debate_file).read_bytes()
+                        st.download_button(
+                            "Baixar Markdown",
+                            data=_db_bytes,
+                            file_name=Path(_debate_file).name,
+                            mime="text/markdown",
+                            key=f"download_debate_{_active_plan_id}",
+                            use_container_width=True,
+                        )
+                    except Exception:
+                        st.caption("⚠️ Não foi possível carregar o markdown para download.")
         else:
             st.caption("_(sem steps ainda)_")
     else:
@@ -1251,6 +1389,38 @@ with col_exec:
                 st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
         else:
             st.caption("Nenhum plano ativo.")
+
+    st.divider()
+    st.caption("📚 Debates concluídos")
+    _saved_debates = _list_saved_debates()
+    if _saved_debates:
+        _debate_labels = [p.name for p in _saved_debates]
+        _selected_label = st.selectbox(
+            "Selecionar debate",
+            options=_debate_labels,
+            key="saved_debate_selector",
+            label_visibility="collapsed",
+        )
+        _selected_file = next((p for p in _saved_debates if p.name == _selected_label), None)
+        if _selected_file:
+            st.caption(str(_selected_file))
+            _hist_open_col, _hist_down_col = st.columns(2)
+            with _hist_open_col:
+                if st.button("Abrir Debate", key=f"open_saved_debate_{_selected_file.name}"):
+                    st.session_state.active_debate_file = str(_selected_file)
+                    st.session_state.show_debate_modal = True
+                    st.rerun()
+            with _hist_down_col:
+                st.download_button(
+                    "Baixar Markdown",
+                    data=_selected_file.read_bytes(),
+                    file_name=_selected_file.name,
+                    mime="text/markdown",
+                    key=f"download_saved_debate_{_selected_file.name}",
+                    use_container_width=True,
+                )
+    else:
+        st.caption("Nenhum debate salvo ainda.")
 
     # Botão ligar/desligar meta_planner
     st.divider()
@@ -1284,6 +1454,9 @@ with col_chat:
     for idx, msg in enumerate(st.session_state.chat_history):
         with st.chat_message(msg["role"]):
             st.markdown(msg["text"])
+            if msg.get("collapsible_markdown"):
+                with st.expander(msg.get("collapsible_label", "Expandir conteúdo"), expanded=False):
+                    st.markdown(msg.get("collapsible_markdown", ""))
             if msg.get("sources"):
                 with st.popover(f"📄 Ver {len(msg['sources'])} trecho(s) consultado(s)"):
                     for i, s in enumerate(msg["sources"], start=1):
@@ -1545,7 +1718,7 @@ if _active_room == "sala_de_debates" and not _is_standby_routing:
 
 if _is_standby_routing:
     _active_plan_state = st.session_state.open_plans[_active_pid].get("state", "standby")
-    _resume_persona = intent_persona or active_persona
+    _resume_persona = st.session_state.open_plans[_active_pid].get("persona") or active_persona
 
     if _active_plan_state == "resuming":
         # Plano já foi retomado mas executor não rodou ainda — executa direto
@@ -1604,13 +1777,15 @@ if _is_standby_routing:
                 str(TOOLS_DIR / "executor.py"),
                 "--plan-id", _active_pid,
                 "--persona", _resume_persona,
-                timeout=600,
+                timeout=3600 if _active_room == "sala_de_debates" else 600,
             )
             # Mostra steps executados no card
             _res_steps = _res_exec_result.get("steps_run", [])
             for _rs in _res_steps:
                 _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_rs.get("status", ""), "⚙️")
                 st.write(f"{_si} {_rs.get('title') or _rs.get('tool', '?')}")
+                if _rs.get("preview"):
+                    st.caption(_rs.get("preview"))
         _res_exec_status_val = _res_exec_result.get("status", "")
         # Recarrega plano do disk (steps/status atualizados pelo executor)
         _reload_plan_from_store(_active_pid, _resume_persona)
@@ -1631,10 +1806,20 @@ if _is_standby_routing:
             _n_steps = _res_exec_result.get("steps_completed", 0)
             _n_chunks = _res_exec_result.get("chunks_inserted", 0)
             _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
+            _debate_file = _res_exec_result.get("debate_file", "")
+            _debate_preview = (_res_exec_result.get("summary") or "").strip()
+            _debate_msg = ""
+            if _debate_file:
+                st.session_state.open_plans[_active_pid]["debate_file"] = _debate_file
+                _debate_msg += f"\n\n📝 Debate salvo em: `{_debate_file}`"
+            if _debate_preview:
+                _debate_msg += f"\n\n**Síntese:** {_debate_preview}"
             chat_add(
                 "assistant",
-                _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}.",
+                _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}." + _debate_msg,
             )
+            if _debate_file:
+                _publish_debate_in_chat(_debate_file)
         else:
             chat_add("assistant", _resume_reply)
     else:
@@ -1654,19 +1839,25 @@ if _plan_id_to_resume and not _is_standby_routing:
 if _requires_plan and st.session_state.get("use_planner", True) and not _is_standby_routing:
     # Create a new plan via meta_planner
     _goal = intent.get("goal") or user_input
+    _plan_persona = active_persona if _active_room == "sala_de_debates" else (intent_persona or active_persona)
     _context_for_plan = {
-        "persona": intent_persona or active_persona,
+        "persona": _plan_persona,
         "memory_context": st.session_state.get("memory_context", {}),
         "entities": intent.get("entities", {}),
         "constraints": intent.get("constraints", []),
         "detected_sources": intent.get("detected_sources", []),
         "room": _active_room,  # ambiente ativo — restringe tools disponíveis no plano
+        "debate_personas": st.session_state.get("debate_personas", []),
+        "debate_topology": st.session_state.get("debate_topology", "all_to_all"),
+        "debate_rounds": st.session_state.get("debate_rounds", 3),
+        "debate_reply_depth": st.session_state.get("debate_reply_depth", 1),
+        "debate_questions_text": st.session_state.get("debate_questions_text", ""),
     }
     with st.spinner("🧠 Planejando..."):
         _plan_result = run_tool(
             str(TOOLS_DIR / "meta_planner.py"),
             "--goal", _goal,
-            "--persona", intent_persona or active_persona,
+            "--persona", _plan_persona,
             "--context-json", json.dumps(_context_for_plan),
             timeout=120,
         )
@@ -1696,7 +1887,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         # Auto-executa se o plano tem steps e não precisa de clarificações
         _plan_state = _new_plan.get("state", "")
         if _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
-            _exec_persona = intent_persona or active_persona
+            _exec_persona = _new_plan.get("persona") or _plan_persona
             with st.status(f"⚙️ Executando plano `{_new_plan_id}`...", expanded=True) as _exec_status:
                 _exec_progress_ph = st.empty()
                 _exec_result = run_tool_streaming(
@@ -1704,13 +1895,15 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     str(TOOLS_DIR / "executor.py"),
                     "--plan-id", _new_plan_id,
                     "--persona", _exec_persona,
-                    timeout=600,
+                    timeout=3600 if _active_room == "sala_de_debates" else 600,
                 )
                 # Mostra steps executados no card
                 _exec_steps_run = _exec_result.get("steps_run", [])
                 for _es in _exec_steps_run:
                     _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_es.get("status", ""), "⚙️")
                     st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}")
+                    if _es.get("preview"):
+                        st.caption(_es.get("preview"))
             _exec_status_val = _exec_result.get("status", "")
             # Recarrega plano do disk (steps/status atualizados pelo executor)
             _reload_plan_from_store(_new_plan_id, _exec_persona)
@@ -1731,10 +1924,20 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                 _n_steps = _exec_result.get("steps_completed", 0)
                 _n_chunks = _exec_result.get("chunks_inserted", 0)
                 _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
+                _debate_file = _exec_result.get("debate_file", "")
+                _debate_preview = (_exec_result.get("summary") or "").strip()
+                _debate_msg = ""
+                if _debate_file:
+                    st.session_state.open_plans[_new_plan_id]["debate_file"] = _debate_file
+                    _debate_msg += f"\n\n📝 Debate salvo em: `{_debate_file}`"
+                if _debate_preview:
+                    _debate_msg += f"\n\n**Síntese:** {_debate_preview}"
                 chat_add(
                     "assistant",
-                    f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}.",
+                    f"✅ **Plano concluído!** {_n_steps} step(s) executado(s){_chunks_msg}." + _debate_msg,
                 )
+                if _debate_file:
+                    _publish_debate_in_chat(_debate_file)
         st.rerun()
 
 # confirm / reject via LLM (sem pending ativo)

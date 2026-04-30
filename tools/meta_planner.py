@@ -24,7 +24,7 @@ Uso como modulo:
   from tools.meta_planner import initial_plan, reflect, resume_plan, load_config
 """
 from __future__ import annotations
-import argparse, json, os, re, sys
+import argparse, json, os, random, re, sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -128,6 +128,221 @@ def _extract_json(text: str) -> dict[str, Any] | None:
 
 def _gen_plan_id() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _extract_debate_topic(goal: str) -> str:
+    """Extrai tema principal de um goal de debate (fallback: goal inteiro)."""
+    txt = (goal or "").strip()
+    m = re.search(r"\bsobre\s*:\s*(.+)$", txt, re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"\bsobre\s+(.+)$", txt, re.IGNORECASE)
+    if m2:
+        return m2.group(1).strip()
+    return txt
+
+
+def _parse_debate_questions(raw: str) -> list[str]:
+    """Extrai perguntas do debate a partir de texto livre, uma por linha ou frase."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+
+    lines = []
+    for line in text.splitlines():
+        cleaned = re.sub(r"^\s*(?:\d+[\).:-]?|[-*•])\s*", "", line).strip()
+        if cleaned:
+            lines.append(cleaned)
+
+    if len(lines) <= 1:
+        split_parts = [p.strip() for p in re.split(r"\?+|;+", text) if p.strip()]
+        if len(split_parts) > 1:
+            lines = split_parts
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        q = line.strip()
+        if not q:
+            continue
+        if not q.endswith("?"):
+            q += "?"
+        key = q.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(q)
+    return result
+
+
+def _debate_pairs(personas: list[str], topology: str, round_index: int) -> list[tuple[str, str]]:
+    """Define quem responde a quem em cada rodada."""
+    if len(personas) <= 1:
+        return []
+    if topology == "random":
+        ordered = list(personas)
+        rng = random.Random(f"debate:{round_index}:{'|'.join(personas)}")
+        rng.shuffle(ordered)
+        if len(ordered) == 2:
+            return [(ordered[0], ordered[1]), (ordered[1], ordered[0])]
+        return [(ordered[i], ordered[(i + 1) % len(ordered)]) for i in range(len(ordered))]
+    return [(speaker, target) for speaker in personas for target in personas if speaker != target]
+
+
+def _debate_safe_key(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_]+", "_", text).strip("_") or "p"
+
+
+def _build_debate_steps(
+    plan_id: str,
+    topic: str,
+    personas: list[str],
+    questions: list[str],
+    topology: str,
+    reply_depth: int,
+    allow_web: str = "1",
+) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    idx = 0
+    open_keys: dict[tuple[int, str], str] = {}
+    reply_keys: dict[tuple[int, int, str, str], str] = {}
+
+    for round_idx, question in enumerate(questions):
+        for speaker_idx, speaker in enumerate(personas):
+            speaker_key = _debate_safe_key(speaker)
+            output_key = f"debate_q{round_idx}_open_{speaker_key}"
+            open_keys[(round_idx, speaker)] = output_key
+            angle = "equilibrado" if speaker_idx == 0 else "complementar"
+            steps.append({
+                "step": idx,
+                "title": f"Rodada {round_idx + 1}: posição inicial de {speaker}",
+                "tool": "debate_builder",
+                "description": f"Gera a posição inicial de {speaker} para a pergunta {round_idx + 1}",
+                "cli_args": {
+                    "mode": "position",
+                    "plan_id": plan_id,
+                    "topic": topic,
+                    "question": question,
+                    "round_index": str(round_idx),
+                    "speaker": speaker,
+                    "angle": angle,
+                    "allow_web": allow_web,
+                    "output_key": output_key,
+                },
+                "produces": output_key,
+                "depends_on": [],
+                "status": "pending",
+            })
+            idx += 1
+
+        for depth in range(1, reply_depth + 1):
+            phase = "replica" if depth == 1 else "treplica"
+            for speaker, target in _debate_pairs(personas, topology, round_idx):
+                speaker_key = _debate_safe_key(speaker)
+                target_key = _debate_safe_key(target)
+                if depth == 1:
+                    previous_key = open_keys[(round_idx, target)]
+                    depends_on = [s["step"] for s in steps if s["produces"] == previous_key]
+                else:
+                    previous_key = reply_keys[(round_idx, depth - 1, target, speaker)]
+                    depends_on = [s["step"] for s in steps if s["produces"] == previous_key]
+
+                output_key = f"debate_q{round_idx}_{phase}_{speaker_key}_to_{target_key}"
+                reply_keys[(round_idx, depth, speaker, target)] = output_key
+                steps.append({
+                    "step": idx,
+                    "title": f"Rodada {round_idx + 1}: {phase} de {speaker} para {target}",
+                    "tool": "debate_builder",
+                    "description": f"Gera {phase} de {speaker} respondendo a {target}",
+                    "cli_args": {
+                        "mode": "reflection",
+                        "phase": phase,
+                        "plan_id": plan_id,
+                        "topic": topic,
+                        "question": question,
+                        "round_index": str(round_idx),
+                        "speaker": speaker,
+                        "other_persona": target,
+                        "previous_text": "{" + previous_key + "}",
+                        "output_key": output_key,
+                    },
+                    "produces": output_key,
+                    "depends_on": depends_on,
+                    "status": "pending",
+                })
+                idx += 1
+
+    steps.append({
+        "step": idx,
+        "title": "Síntese final e salvamento em markdown",
+        "tool": "debate_builder",
+        "description": "Consolida todas as rodadas e salva o debate completo",
+        "cli_args": {
+            "mode": "save_multi",
+            "plan_id": plan_id,
+            "topic": topic,
+            "personas_json": json.dumps(personas, ensure_ascii=False),
+            "questions_json": json.dumps(questions, ensure_ascii=False),
+            "topology": topology,
+            "reply_depth": str(reply_depth),
+        },
+        "produces": "debate_markdown",
+        "depends_on": [s["step"] for s in steps],
+        "status": "pending",
+    })
+    return steps
+
+
+def _normalize_tool_name(name: str) -> str:
+    """Normaliza nome de tool gerado pelo LLM (remove sufixo .py e espaços)."""
+    t = (name or "").strip()
+    if t.endswith(".py"):
+        t = t[:-3]
+    return t
+
+
+def _sanitize_planned_steps(
+    steps: list[dict[str, Any]],
+    allowed_tools: set[str],
+    room: str,
+    goal: str,
+    persona: str,
+) -> list[dict[str, Any]]:
+    """Limpa steps inválidos do LLM para evitar erros no executor."""
+    banned = {"meta_planner", "planner", "intent_parser", "tool_registry"}
+    ingest_tools = {"uploader", "downloader", "transcriber", "formatter", "ingestor"}
+
+    cleaned: list[dict[str, Any]] = []
+    for s in steps or []:
+        tool = _normalize_tool_name(str(s.get("tool", "")))
+        if not tool or tool in banned:
+            continue
+        if tool not in allowed_tools and tool != "context_note":
+            continue
+        if room == "sala_de_debates" and tool in ingest_tools:
+            continue
+        s2 = dict(s)
+        s2["tool"] = tool
+        cleaned.append(s2)
+
+    # Fallback seguro para debates sem step executável
+    if not cleaned and room == "sala_de_debates":
+        cleaned = [{
+            "step": 0,
+            "title": "Raciocinar e sintetizar o debate",
+            "tool": "reasoner",
+            "description": "Analisar tema do debate com base na memória e, se necessário, web",
+            "cli_args": {"persona": persona, "question": goal},
+            "produces": "debate_synthesis",
+            "depends_on": [],
+            "status": "pending",
+        }]
+
+    for i, s in enumerate(cleaned):
+        s.setdefault("step", i)
+        s.setdefault("status", "pending")
+        s.setdefault("depends_on", [])
+
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +452,72 @@ def initial_plan(
     from tool_registry import catalog_as_prompt_block
 
     catalog_block = catalog_as_prompt_block(catalog) if catalog else "(nenhuma tool disponivel)"
+    catalog_tools = {_normalize_tool_name(str(t.get("name", ""))) for t in catalog}
+    room = str(context.get("room", ""))
     context_block = json.dumps(context, ensure_ascii=False, indent=2)
+
+    # Debate: gera fluxo estruturado e pergunta pelas questões no início se faltarem.
+    if room == "sala_de_debates":
+        plan_id = _gen_plan_id()
+        debate_personas = [p for p in (context.get("debate_personas") or []) if isinstance(p, str) and p.strip()][:3]
+        if persona and persona not in debate_personas:
+            debate_personas.append(persona)
+        if len(debate_personas) < 2:
+            debate_personas = [persona, "proadi-susi"] if persona != "proadi-susi" else [persona, "romano"]
+
+        topic = _extract_debate_topic(goal)
+        topology = str(context.get("debate_topology") or "all_to_all")
+        rounds = max(1, min(int(context.get("debate_rounds") or 3), 10))
+        reply_depth = max(0, int(context.get("debate_reply_depth") or 1))
+        if len(debate_personas) >= 3:
+            reply_depth = min(reply_depth, 1)
+        else:
+            reply_depth = min(reply_depth, 2)
+
+        questions = _parse_debate_questions(str(context.get("debate_questions_text") or ""))
+        metadata = {
+            "room": "sala_de_debates",
+            "topic": topic,
+            "debate_personas": debate_personas,
+            "debate_topology": topology,
+            "debate_rounds": rounds,
+            "debate_reply_depth": reply_depth,
+            "debate_questions": questions,
+        }
+
+        if len(questions) < rounds:
+            missing = rounds - len(questions)
+            questions_hint = "Informe uma pergunta por linha."
+            clarifs = [
+                f"Defina as {rounds} perguntas iniciais do debate ({missing} ainda faltando). {questions_hint}",
+            ]
+            return {
+                "plan_id": plan_id,
+                "goal": goal,
+                "persona": persona,
+                "state": "standby",
+                "reasoning": "Debate precisa das perguntas iniciais para montar as rodadas.",
+                "clarifications_needed": clarifs,
+                "steps": [],
+                "metadata": metadata,
+                "created": datetime.now().isoformat(),
+            }
+
+        questions = questions[:rounds]
+        metadata["debate_questions"] = questions
+        steps = _build_debate_steps(plan_id, topic, debate_personas, questions, topology, reply_depth, allow_web="1")
+        log(f"plano de debate dinamico: {plan_id} personas={debate_personas} rounds={len(questions)}")
+        return {
+            "plan_id": plan_id,
+            "goal": goal,
+            "persona": persona,
+            "state": "running",
+            "reasoning": "Fluxo de debate estruturado com etapas explícitas por rodada.",
+            "clarifications_needed": [],
+            "steps": steps,
+            "metadata": metadata,
+            "created": datetime.now().isoformat(),
+        }
 
     user_msg = (
         f"## Objetivo\n{goal}\n\n"
@@ -267,15 +547,19 @@ def initial_plan(
         }
 
     plan_id = _gen_plan_id()
-    steps = parsed.get("steps", [])
-    # Garante campo status em cada step
-    for i, s in enumerate(steps):
-        s.setdefault("step", i)
-        s.setdefault("status", "pending")
-        s.setdefault("depends_on", [])
+    steps = _sanitize_planned_steps(
+        parsed.get("steps", []),
+        allowed_tools=catalog_tools,
+        room=room,
+        goal=goal,
+        persona=persona,
+    )
 
     _state = parsed.get("state", "running")
     _clarifs = parsed.get("clarifications_needed", [])
+    # Se houver perguntas pendentes, o estado precisa ser standby
+    if _clarifs:
+        _state = "standby"
     log(f"plano gerado: {plan_id} state={_state} steps={len(steps)} clarifications={len(_clarifs)}")
     for i, s in enumerate(steps):
         log(f"  step[{i}] tool={s.get('tool','?')} title={s.get('title','')[:50]}")
@@ -363,6 +647,54 @@ def resume_plan(
     if plan.get("state") not in {"standby", "planning"}:
         raise ValueError(f"Plano nao esta em standby: state={plan.get('state')}")
 
+    metadata = plan.get("metadata", {}) or {}
+    if metadata.get("room") == "sala_de_debates":
+        existing_questions = list(metadata.get("debate_questions") or [])
+        if context_note:
+            for q in _parse_debate_questions(context_note):
+                if q not in existing_questions:
+                    existing_questions.append(q)
+        rounds = max(1, min(int(metadata.get("debate_rounds") or 3), 10))
+        if len(existing_questions) < rounds:
+            missing = rounds - len(existing_questions)
+            question = f"Ainda faltam {missing} pergunta(s) para iniciar o debate. Informe uma por linha."
+            updated = update_plan_state(plan_id, persona, "standby", pending_reason=question, sources_received=sources)
+            import yaml
+            plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+            updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+            updated_data.setdefault("metadata", {})["debate_questions"] = existing_questions
+            plan_file.write_text(
+                yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            return updated_data
+
+        metadata["debate_questions"] = existing_questions[:rounds]
+        steps = _build_debate_steps(
+            plan_id,
+            str(metadata.get("topic") or plan.get("goal") or "Debate"),
+            list(metadata.get("debate_personas") or [persona]),
+            metadata["debate_questions"],
+            str(metadata.get("debate_topology") or "all_to_all"),
+            int(metadata.get("debate_reply_depth") or 1),
+            allow_web="1",
+        )
+        updated = update_plan_state(plan_id, persona, "resuming", sources_received=sources)
+        import yaml
+        plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+        updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+        updated_data["steps"] = steps
+        updated_data["state"] = "resuming"
+        updated_data["sources_received"] = sources
+        updated_data["pending_reason"] = ""
+        updated_data["metadata"] = metadata
+        plan_file.write_text(
+            yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        log(f"plano de debate retomado: {plan_id}, steps={len(steps)}")
+        return updated_data
+
     # cli_args corretos para cada tool do pipeline de ingestao
     def _tool_cli_args(tool_name: str, source_path: str, persona: str) -> dict[str, Any]:
         """Retorna cli_args corretos para cada tool do pipeline."""
@@ -422,11 +754,14 @@ def resume_plan(
 
     # Tools que compõem o pipeline de ingestão — sempre substituídas pelos ingest_steps
     _PIPELINE_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor", "context_note"}
+    _INVALID_META_TOOLS = {"meta_planner", "meta_planner.py", "planner", "planner.py", "intent_parser", "tool_registry"}
 
     # Remove steps pendentes que fazem parte do pipeline de ingestão (são substituídos
     # pelos ingest_steps recém-injetados) e steps com placeholders não resolvidos
     import re as _re
     def _step_is_stale(s: dict) -> bool:
+        if _normalize_tool_name(str(s.get("tool", ""))) in _INVALID_META_TOOLS:
+            return True
         if s.get("tool") in _PIPELINE_TOOLS:
             return True
         return any(
@@ -511,6 +846,7 @@ def main() -> None:
                     plan["steps"], state=plan["state"],
                     reasoning=plan.get("reasoning", ""),
                     pending_reason="; ".join(plan.get("clarifications_needed", [])),
+                    metadata=plan.get("metadata", {}),
                 )
             emit({"status": "done", "plan": plan, "plan_id": plan["plan_id"]})
     except Exception as exc:

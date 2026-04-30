@@ -99,6 +99,7 @@ def save_plan(
     reasoning: str = "",
     pending_reason: str = "",
     sources_received: list[Any] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Cria ou sobrescreve um plano."""
     plan = {
@@ -111,6 +112,7 @@ def save_plan(
         "reasoning": reasoning,
         "pending_reason": pending_reason,
         "sources_received": sources_received or [],
+        "metadata": metadata or {},
         "steps": steps,
         "execution_history": [],
     }

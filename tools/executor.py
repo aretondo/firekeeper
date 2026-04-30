@@ -61,6 +61,7 @@ def load_config() -> dict[str, Any]:
             "formatter": int(os.getenv("FORMATTER_TIMEOUT", "120")),
             "interpreter": int(os.getenv("INTERPRETER_TIMEOUT", "600")),
             "ingestor": int(os.getenv("INGESTOR_TIMEOUT", "240")),
+            "debate_builder": int(os.getenv("DEBATE_BUILDER_TIMEOUT", "900")),
             "default": int(os.getenv("TOOL_DEFAULT_TIMEOUT", "300")),
         },
     }
@@ -109,6 +110,12 @@ _TOOL_VALID_ARGS: dict[str, set[str]] = {
     "ingestor":          {"file", "collection", "batch_id", "item_index"},
     "downloader":        {"url", "persona"},
     "source_classifier": {"files", "urls", "text", "persona"},
+    "debate_builder":    {
+        "mode", "plan_id", "topic", "question", "questions_json", "personas_json", "allow_web", "persona", "speaker", "angle",
+        "other_persona", "previous_text", "output_key", "round_a_text", "round_b_text",
+        "cross_a_text", "cross_b_text", "round_a_sources_count", "round_b_sources_count",
+        "phase", "round_index", "topology", "reply_depth",
+    },
 }
 
 
@@ -120,8 +127,17 @@ def _sanitize_cli_args(tool_name: str, cli_args: dict[str, Any]) -> dict[str, An
     return {k: v for k, v in cli_args.items() if k in valid}
 
 
+def _normalize_tool_name(tool_name: str) -> str:
+    """Normaliza nome de tool gerado pelo LLM (ex.: meta_planner.py -> meta_planner)."""
+    t = (tool_name or "").strip()
+    if t.endswith(".py"):
+        t = t[:-3]
+    return t
+
+
 def _run_tool(tool_name: str, cli_args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """Executa uma ferramenta como subprocess e retorna o JSON de saída."""
+    tool_name = _normalize_tool_name(tool_name)
     # Sanitiza args para evitar "unrecognized arguments" por inject do reflect
     cli_args = _sanitize_cli_args(tool_name, cli_args)
 
@@ -369,6 +385,16 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
         if result.get("file"):
             context["generated_tool_file"] = result["file"]
             context["generated_tool_name"] = result.get("name", "")
+    elif tool_name == "debate_builder":
+        output_key = result.get("output_key", "")
+        if output_key and result.get("text"):
+            context[output_key] = result.get("text", "")
+            context[f"{output_key}_sources_count"] = result.get("sources_count", 0)
+            context[f"{output_key}_preview"] = result.get("text", "")[:400]
+        if result.get("debate_file"):
+            context["debate_file"] = result.get("debate_file", "")
+        if result.get("summary"):
+            context["debate_summary"] = result.get("summary", "")
 
 
 def execute_meta_plan(
@@ -435,16 +461,20 @@ def execute_meta_plan(
     steps_run: list[dict[str, Any]] = []  # histórico para retorno ao app
 
     # Tools válidas — impede inject de tools imaginárias pelo reflect
-    _VALID_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "ingestor",
-                    "sandbox_manager", "downloader", "source_classifier", "coder", "plan_store"}
+    _VALID_TOOLS = {
+        "uploader", "transcriber", "formatter", "interpreter", "ingestor",
+        "sandbox_manager", "downloader", "source_classifier", "coder", "plan_store",
+        "reasoner", "searcher", "web_searcher", "qa", "site_analyzer", "debate_builder",
+    }
 
     # Tools que aceitam --persona como argumento CLI
     _PERSONA_TOOLS = {"uploader", "transcriber", "formatter", "interpreter",
                       "source_classifier", "coder", "plan_store"}
+    _INTERNAL_ONLY_TOOLS = {"meta_planner", "planner", "intent_parser", "tool_registry"}
 
     while i < len(remaining):
         step_def = remaining[i]
-        tool_name = step_def.get("tool", "")
+        tool_name = _normalize_tool_name(step_def.get("tool", ""))
         step_idx = step_def.get("step", i)
         raw_args = dict(step_def.get("cli_args", {}))
 
@@ -480,6 +510,15 @@ def execute_meta_plan(
         log(f"  cli_args : {json.dumps(cli_args, ensure_ascii=False)}")
         if progress_cb:
             progress_cb(progress_msg)
+
+        # Ferramentas internas de planejamento não devem ser executadas como step
+        if tool_name in _INTERNAL_ONLY_TOOLS:
+            log(f"  tool interna detectada no plano ({tool_name}) — marcando como skipped")
+            update_plan_state(plan_id, persona, "running",
+                              step_index=step_idx, step_status="skipped")
+            steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "skipped"})
+            i += 1
+            continue
 
         # context_note é um step interno (não há tool .py) — apenas registra no contexto e avança
         if tool_name == "context_note":
@@ -527,12 +566,15 @@ def execute_meta_plan(
                     "steps_completed": steps_completed,
                     "chunks_inserted": chunks_total,
                     "steps_run": steps_run,
+                    "debate_file": context.get("debate_file", ""),
+                    "summary": context.get("debate_summary", ""),
                 }
         else:
             consecutive_errors = 0
 
+        _preview = (result.get("text") or result.get("summary") or "")[:500]
         log(f"  result   : status={step_status} {'error='+result.get('error','')[:120] if step_status=='error' else 'ok'}")
-        steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": step_status})
+        steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": step_status, "preview": _preview})
 
         update_plan_state(
             plan_id, persona, "running",
@@ -569,6 +611,8 @@ def execute_meta_plan(
                 "steps_completed": steps_completed,
                 "chunks_inserted": chunks_total,
                 "steps_run": steps_run,
+                "debate_file": context.get("debate_file", ""),
+                "summary": context.get("debate_summary", ""),
             }
 
         if action == "done":
@@ -579,6 +623,8 @@ def execute_meta_plan(
                 "steps_completed": steps_completed,
                 "chunks_inserted": chunks_total,
                 "steps_run": steps_run,
+                "debate_file": context.get("debate_file", ""),
+                "summary": context.get("debate_summary", ""),
             }
 
         if action == "inject":
@@ -610,6 +656,8 @@ def execute_meta_plan(
         "steps_completed": steps_completed,
         "chunks_inserted": chunks_total,
         "steps_run": steps_run,
+        "debate_file": context.get("debate_file", ""),
+        "summary": context.get("debate_summary", ""),
     }
 
 
