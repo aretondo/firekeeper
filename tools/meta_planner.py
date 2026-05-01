@@ -732,10 +732,12 @@ Retorne SOMENTE um JSON valido neste formato:
 - Se precisar de informacao do usuario antes de comecar (ex: nao sabe os arquivos): state="standby", clarifications_needed nao vazio
 - Se puder comecar imediatamente: state="running", clarifications_needed=[]
 - Use tool="coder" SOMENTE se a tool necessaria realmente nao existir no catalogo
-- Seja especifico nos cli_args usando os campos disponiveis no context
+- SEJA ESPECIFICO nos cli_args. Se o usuario deu uma URL, ela DEVE aparecer nos cli_args da tool correspondente (ex: --url no downloader ou source_classifier).
+- NUNCA deixe cli_args vazios para ferramentas que exigem entrada (downloader, source_classifier, uploader, transcriber).
 - Arquivos locais enviados pelo usuario ficam em: data/uploads/<persona>/<nome_do_arquivo>
 - Se o caminho real do arquivo for conhecido no context, use-o em cli_args (nao use <placeholders>)
 - Se o caminho nao for conhecido ainda, use state="standby" para aguardar o usuario enviar o arquivo
+- Fontes detectadas pelo sistema aparecem no Contexto. Use-as!
 
 REGRAS POR AMBIENTE (context.room):
 - sala_de_aula: SOMENTE tools de ingestao (uploader, transcriber, formatter, interpreter, ingestor, downloader, source_classifier). NAO use coder, search, chat.
@@ -968,6 +970,8 @@ def initial_plan(
         }
 
     plan_id = _gen_plan_id()
+    candidates = _extract_candidate_sources(goal, context)
+    
     steps = _sanitize_planned_steps(
         parsed.get("steps", []),
         allowed_tools=catalog_tools,
@@ -975,6 +979,23 @@ def initial_plan(
         goal=goal,
         persona=persona,
     )
+
+    # Injeção automática de fontes se o LLM falhar em preencher cli_args em steps críticos
+    if candidates:
+        for s in steps:
+            t = s.get("tool", "")
+            args = s.get("cli_args", {})
+            if t == "source_classifier" and not args.get("urls") and not args.get("files"):
+                urls = [c for c in candidates if c.startswith("http")]
+                files = [c for c in candidates if not c.startswith("http")]
+                if urls: s.setdefault("cli_args", {})["urls"] = urls
+                if files: s.setdefault("cli_args", {})["files"] = files
+                log(f"injeção manual de fontes no step {t}")
+            elif t == "downloader" and not args.get("url"):
+                urls = [c for c in candidates if c.startswith("http")]
+                if urls: s.setdefault("cli_args", {})["url"] = urls[0]
+                log(f"injeção manual de fonte no step {t}")
+
     if default_steps:
         steps = _merge_default_pipeline_with_planned(default_steps, steps)
         log(f"pipe-base mesclada com planner: {len(default_steps)} step(s) base, {len(steps)} no total")
@@ -1048,6 +1069,7 @@ def initial_plan(
         "clarifications_needed": _clarifs,
         "steps": steps,
         "metadata": metadata,
+        "sources_received": [{"source": c, "type": "auto"} for c in (candidates if 'candidates' in locals() else [])],
         "created": datetime.now().isoformat(),
     }
 
@@ -1208,6 +1230,38 @@ def resume_plan(
             log(f"plano retomado por seleção humana de pipe: {plan_id}, pipeline={selected}")
             return updated_data
 
+    # Só tratamos como "nova fonte" quando não é context_note e há source real.
+    real_sources = [
+        s for s in (sources or [])
+        if str((s or {}).get("type", "")).strip() != "context_note"
+        and str((s or {}).get("source", "")).strip()
+    ]
+
+    # Retomada textual (ex.: "tenta novamente") não deve reescrever a fila de steps.
+    # Apenas limpa pending_reason e volta para resuming, preservando o plano atual.
+    if not real_sources:
+        updated = update_plan_state(
+            plan_id,
+            persona,
+            "resuming",
+            pending_reason="",
+            sources_received=sources,
+        )
+        import yaml
+        plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+        updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+        updated_data["state"] = "resuming"
+        updated_data["pending_reason"] = ""
+        updated_data["sources_received"] = sources
+        if context_note:
+            updated_data.setdefault("metadata", {})["last_resume_note"] = context_note
+        plan_file.write_text(
+            yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        log(f"plano retomado sem novas fontes: {plan_id}, mantendo {len(updated_data.get('steps', []))} step(s)")
+        return updated_data
+
     # cli_args corretos para cada tool do pipeline de ingestao
     def _tool_cli_args(tool_name: str, source_path: str, persona: str) -> dict[str, Any]:
         """Retorna cli_args corretos para cada tool do pipeline."""
@@ -1233,7 +1287,7 @@ def resume_plan(
         "source_classifier": "Classificar",
     }
 
-    for src in sources:
+    for src in real_sources:
         src_type = src.get("type", "")
         pipeline_hint = src.get("pipeline_hint", [])
         source_path = src.get("source", "")
@@ -1267,7 +1321,11 @@ def resume_plan(
         })
 
     # Tools que compõem o pipeline de ingestão — sempre substituídas pelos ingest_steps
-    _PIPELINE_TOOLS = {"uploader", "transcriber", "formatter", "interpreter", "persona_memory_sync", "ingestor", "context_note"}
+    _PIPELINE_TOOLS = {
+        "uploader", "downloader", "deduplicator", "vision_extractor", "transcriber",
+        "content_classifier", "formatter", "interpreter", "persona_memory_sync",
+        "ingestor", "semantic_validator", "context_note",
+    }
     _INVALID_META_TOOLS = {"meta_planner", "meta_planner.py", "planner", "planner.py", "intent_parser", "tool_registry"}
 
     # Remove steps pendentes que fazem parte do pipeline de ingestão (são substituídos
