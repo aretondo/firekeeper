@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -368,6 +369,7 @@ def _open_plan_in_chat(plan_id: str, plan: dict) -> None:
     """Publica no chat o contexto do plano selecionado (estado + próximos passos)."""
     state = str(plan.get("state", "")).strip() or "unknown"
     pending = [s for s in plan.get("steps", []) if s.get("status", "pending") == "pending"]
+    pending.sort(key=lambda s: int(s.get("step", 10**9)) if str(s.get("step", "")).isdigit() else 10**9)
     preview = pending[:8]
     lines = [
         f"📋 **Plano ativo no chat:** `{plan_id}`",
@@ -412,7 +414,11 @@ def _pause_plan_from_exec_card(plan_id: str, persona: str) -> None:
 
 
 def _mark_plan_pending_from_step(plan_id: str, persona: str, step_index: int) -> None:
-    """Marca como pending todos os steps a partir do índice informado."""
+    """Marca como pending todos os steps a partir do step escolhido.
+
+    Usa o número lógico do step (campo `step`) e neutraliza pendências anteriores
+    para impedir replay indevido desde o início do plano.
+    """
     try:
         sys.path.insert(0, str(TOOLS_DIR))
         from plan_store import load_plan as _lp
@@ -424,16 +430,32 @@ def _mark_plan_pending_from_step(plan_id: str, persona: str, step_index: int) ->
             chat_add("assistant", f"❌ Step inválido para retomar a partir daqui: {step_index}.")
             return
 
+        selected = steps[int(step_index)]
+        selected_step_no = selected.get("step", step_index)
+        try:
+            selected_step_no = int(selected_step_no)
+        except Exception:
+            selected_step_no = int(step_index)
+
         for idx, stp in enumerate(steps):
-            if idx >= int(step_index):
+            step_no = stp.get("step", idx)
+            try:
+                step_no = int(step_no)
+            except Exception:
+                step_no = idx
+
+            if step_no >= selected_step_no:
                 stp["status"] = "pending"
                 stp.pop("elapsed_seconds", None)
                 stp.pop("started_at", None)
                 stp.pop("ended_at", None)
+            elif stp.get("status") == "pending":
+                # Evita executar pendências anteriores ao ponto escolhido.
+                stp["status"] = "skipped"
 
         plan["steps"] = steps
         plan["state"] = "standby"
-        plan["pending_reason"] = f"Reprocessamento solicitado a partir do step {step_index}."
+        plan["pending_reason"] = f"Reprocessamento solicitado a partir do step {selected_step_no}."
         plan["updated"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
 
         plan_file = ROOT / "data" / "plans" / persona / f"{plan_id}.yaml"
@@ -445,7 +467,7 @@ def _mark_plan_pending_from_step(plan_id: str, persona: str, step_index: int) ->
         st.session_state.open_plans[plan_id] = plan
         chat_add(
             "assistant",
-            f"↺ Steps a partir de **{step_index}** foram marcados como pendentes no plano `{plan_id}`. "
+            f"↺ Steps a partir de **{selected_step_no}** foram marcados como pendentes no plano `{plan_id}`. "
             "Clique em **Retomar** para continuar desse ponto.",
         )
     except Exception as exc:
@@ -746,8 +768,20 @@ def is_error(result: dict) -> bool:
 
 
 def get_personas() -> list[dict]:
+    # Cache curto para evitar spam de --list em cada rerun do Streamlit.
+    cache = st.session_state.get("_personas_cache") or {}
+    ts = float(cache.get("ts") or 0.0)
+    if cache.get("data") is not None and (time.time() - ts) < 8.0:
+        return list(cache.get("data") or [])
+
     result = run_tool(str(TOOLS_DIR / "persona_manager.py"), "--list", timeout=30)
-    return result.get("personas", [])
+    personas = result.get("personas", [])
+    st.session_state["_personas_cache"] = {"ts": time.time(), "data": list(personas)}
+    return personas
+
+
+def _invalidate_personas_cache() -> None:
+    st.session_state.pop("_personas_cache", None)
 
 
 # ---------------------------------------------------------------------------
@@ -2779,6 +2813,7 @@ if action == "create_persona":
         chat_add("assistant", f"❌ Falha ao criar persona: {result['error']}")
     else:
         st.session_state.active_persona = slug
+        _invalidate_personas_cache()
         chat_add(
             "assistant",
             f"✅ Persona **{slug}** criada com sucesso!\n\n"
