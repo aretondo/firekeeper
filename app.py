@@ -135,21 +135,28 @@ if not st.session_state.active_persona:
 if not st.session_state.open_plans and st.session_state.active_persona:
     try:
         sys.path.insert(0, str(TOOLS_DIR))
-        from plan_store import list_plans as _list_plans
-        _active_states = {"planning", "running", "standby", "resuming"}
-        _loaded = _list_plans(st.session_state.active_persona)
-        _loaded_active = {
-            p["plan_id"]: p for p in _loaded
-            if p.get("state") in _active_states
-            and len(p.get("steps", [])) > 0  # ignora planos sem steps (quebrados)
-        }
+        from plan_store import list_plans as _list_plans, load_plan as _load_plan
+        # Carregamos praticamente todos os estados, exceto 'done' se estiver muito antigo
+        _active_states = {"planning", "running", "standby", "resuming", "error", "cancelled"}
+        _listed = _list_plans(st.session_state.active_persona)
+        
+        _loaded_active = {}
+        for p in _listed:
+            if p.get("state") in _active_states:
+                # Carrega o plano completo (com steps) para o session_state
+                try:
+                    full_plan = _load_plan(p["plan_id"], st.session_state.active_persona)
+                    _loaded_active[p["plan_id"]] = full_plan
+                except Exception:
+                    _loaded_active[p["plan_id"]] = p # fallback para o resumo
+        
         if _loaded_active:
             st.session_state.open_plans = _loaded_active
             if not st.session_state.active_plan_id:
                 # Seleciona o plano mais recente automaticamente
                 st.session_state.active_plan_id = list(_loaded_active.keys())[-1]
-    except Exception:
-        pass  # plan_store ausente ou data/plans vazio — sem problema
+    except Exception as e:
+        print(f"[app] Erro ao carregar planos iniciais: {e}", file=sys.stderr)
 
 apply_theme(st.session_state.theme)
 
@@ -321,7 +328,12 @@ def run_tool(*args: str, timeout: int = 300) -> dict:
         return {"error": str(exc), "step": "app"}
 
 
-def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> dict:
+def run_tool_streaming(
+    progress_placeholder,
+    *args: str,
+    timeout: int = 600,
+    enable_half_timeout_prompt: bool = False,
+) -> dict:
     import re as _re
     import time
 
@@ -368,12 +380,36 @@ def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> 
     threading.Thread(target=_read_stderr, daemon=True).start()
     threading.Thread(target=_read_stdout, daemon=True).start()
 
+    base_timeout = max(1, int(timeout))
+    half_timeout = max(1, base_timeout // 2)
+    current_timeout = base_timeout
+    half_prompted = False
     start = time.time()
     while proc.poll() is None:
-        if time.time() - start > timeout:
+        elapsed = time.time() - start
+
+        # Interrupção manual solicitada pelo usuário no botão "Parar"
+        if st.session_state.get("stop_requested"):
+            st.session_state.stop_requested = False
             proc.kill()
             stdout_done.wait(timeout=3)
-            return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
+            return {"error": "Execução interrompida pelo usuário.", "step": "app"}
+
+        # Na metade do timeout, pergunta na caixa de execução e amplia a janela em +timeout/2
+        if enable_half_timeout_prompt and not half_prompted and elapsed >= half_timeout:
+            half_prompted = True
+            current_timeout += half_timeout
+            progress_placeholder.caption(
+                f"⏱️ Metade do tempo atingida ({half_timeout}s de {base_timeout}s). "
+                f"Deseja continuar a execução? Clique em ⏹ Parar para interromper. "
+                f"Sem interrupção, estendi automaticamente em +{half_timeout}s "
+                f"(novo limite: {current_timeout}s)."
+            )
+
+        if elapsed > current_timeout:
+            proc.kill()
+            stdout_done.wait(timeout=3)
+            return {"error": f"Tempo limite atingido ({current_timeout}s).", "step": "app"}
         last_line = None
         try:
             while True:
@@ -386,8 +422,8 @@ def run_tool_streaming(progress_placeholder, *args: str, timeout: int = 600) -> 
                 pct_part = clean.split("%")[0].strip()
                 try:
                     pct = int(float(pct_part))
-                    elapsed = int(time.time() - start)
-                    progress_placeholder.caption(f"⏳ {pct}% concluído ({elapsed}s)")
+                    elapsed_int = int(elapsed)
+                    progress_placeholder.caption(f"⏳ {pct}% concluído ({elapsed_int}s)")
                 except ValueError:
                     progress_placeholder.caption(f"⏳ {clean}")
             elif clean:
@@ -2053,94 +2089,76 @@ if _is_standby_routing:
             + ("\n- ..." if len(_resumed_plan.get("steps", [])) > 5 else "")
         )
 
-    # Auto-executa os steps pendentes do plano (independente de ser standby ou resuming)
+    # Auto-executa os steps pendentes do plano (LOOP PASSO A PASSO DINÂMICO)
     _exec_plan = st.session_state.open_plans[_active_pid]
     if _exec_plan.get("steps"):
+        _total_steps = len(_exec_plan.get("steps", []))
+        _steps_run_all = []
+        _chunks_total = 0
+        
         with st.status(f"⚙️ Executando plano `{_active_pid}`...", expanded=True) as _res_exec_status:
-            _res_progress = st.empty()
-            _res_exec_result = run_tool_streaming(
-                _res_progress,
-                str(TOOLS_DIR / "executor.py"),
-                "--plan-id", _active_pid,
-                "--persona", _resume_persona,
-                timeout=3600 if _active_room == "sala_de_debates" else 600,
-            )
-            # Mostra steps executados no card
-            _res_steps = _res_exec_result.get("steps_run", [])
-            for _rs in _res_steps:
-                _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_rs.get("status", ""), "⚙️")
-                st.write(f"{_si} {_rs.get('title') or _rs.get('tool', '?')}")
-                if _rs.get("preview"):
-                    st.caption(_rs.get("preview"))
-        _res_exec_status_val = _res_exec_result.get("status", "")
-        st.session_state["last_tools_trace"] = _res_exec_result.get("steps_run", []) or []
-        st.session_state["last_tools_trace_plan_id"] = _active_pid
-        # Recarrega plano do disk (steps/status atualizados pelo executor)
-        _reload_plan_from_store(_active_pid, _resume_persona)
-        if is_error(_res_exec_result):
-            chat_add("assistant", _resume_reply)
-            chat_add("assistant", f"❌ Falha na execução: {_res_exec_result['error']}")
-            _publish_execution_trace_in_chat(_res_exec_result)
-        elif _res_exec_status_val == "standby":
-            _q = _res_exec_result.get("question", "")
-            st.session_state.open_plans[_active_pid]["state"] = "standby"
-            st.session_state.open_plans[_active_pid]["pending_reason"] = _q
-            _n_done = _res_exec_result.get("steps_completed", 0)
-            chat_add(
-                "assistant",
-                _resume_reply + f"\n\n⏸ **Pausado** após {_n_done} step(s).\n\n**Pergunta:** {_q}",
-            )
-            _publish_execution_trace_in_chat(_res_exec_result)
-        elif _res_exec_status_val == "done":
-            st.session_state.open_plans[_active_pid]["state"] = "done"
-            _n_steps = _res_exec_result.get("steps_completed", 0)
-            _n_chunks = _res_exec_result.get("chunks_inserted", 0)
-            _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
-            _debate_file = _res_exec_result.get("debate_file", "")
-            _debate_preview = (_res_exec_result.get("summary") or "").strip()
-            _debate_msg = ""
-            if _debate_file:
-                st.session_state.open_plans[_active_pid]["debate_file"] = _debate_file
-                _debate_msg += f"\n\n📝 Debate salvo em: `{_debate_file}`"
-            if _debate_preview:
-                _debate_msg += f"\n\n**Síntese:** {_debate_preview}"
+            while True:
+                # 1. Verifica se o usuário pediu para parar
+                if st.session_state.get("stop_requested"):
+                    st.session_state.stop_requested = False
+                    chat_add("assistant", f"⏹ Interrupção solicitada. Plano `{_active_pid}` pausado.")
+                    break
+                
+                # 2. Recarrega para ver qual é o próximo passo pendente
+                _p = _reload_plan_from_store(_active_pid, _resume_persona)
+                _steps = _p.get("steps", [])
+                _pending = [s for s in _steps if s.get("status", "pending") == "pending"]
+                
+                if not _pending:
+                    break
+                
+                _next_step = _pending[0]
+                _res_exec_status.update(label=f"⚙️ Executando: **{_next_step.get('title')}**")
+                
+                # 3. Chama o executor para APENAS UM passo
+                _step_result = run_tool(
+                    str(TOOLS_DIR / "executor.py"),
+                    "--plan-id", _active_pid,
+                    "--persona", _resume_persona,
+                    "--limit", "1",
+                    timeout=900 # Tempo generoso para transcrição
+                )
+                
+                if is_error(_step_result):
+                    st.error(f"❌ Erro no step: {_step_result['error']}")
+                    _publish_execution_trace_in_chat(_step_result)
+                    break
+                
+                # 4. Coleta resultados e atualiza UI parcial
+                _steps_run = _step_result.get("steps_run", [])
+                _steps_run_all.extend(_steps_run)
+                _chunks_total += _step_result.get("chunks_inserted", 0)
+                
+                for _rs in _steps_run:
+                    _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_rs.get("status", ""), "⚙️")
+                    st.write(f"{_si} {_rs.get('title') or _rs.get('tool', '?')}")
+                
+                # Se o executor retornou standby (ex: pergunta), paramos o loop
+                if _step_result.get("status") == "standby":
+                    break
+                    
+                # Se terminou tudo
+                if _step_result.get("status") == "done":
+                    break
             
-            # For Ateliê queries (reasoner), display answer + sources instead of chunks
-            _answer = (_res_exec_result.get("answer") or "").strip()
-            _sources = _res_exec_result.get("sources", [])
-                if _answer:
-                    st.session_state.last_generated_answer = _answer
-                    st.session_state.last_generated_goal = _exec_plan.get("goal", "")
-            _mem_categories = _res_exec_result.get("memory_categories", []) or []
-            if _mem_categories:
-                _cat_lines = ["📚 **Panorama da memória (categorias):**"]
-                for _c in _mem_categories[:12]:
-                    _name = _c.get("name", "?")
-                    _count = _c.get("count", 0)
-                    _ex = ", ".join((_c.get("examples") or [])[:2])
-                    _cat_lines.append(f"- {_name}: {_count} item(ns)" + (f". Ex.: {_ex}" if _ex else ""))
-                chat_add("assistant", "\n".join(_cat_lines))
-            if _answer:
-                # Memory/reasoning query — display answer + sources
-                _answer_msg = f"\n\n{_answer}"
-                chat_add(
-                    "assistant",
-                    _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s).{_answer_msg}",
-                    sources=_sources if _sources else None,
-                )
-            else:
-                # Regular ingestion pipeline — display chunk count
-                chat_add(
-                    "assistant",
-                    _resume_reply + f"\n\n✅ **Concluído!** {_n_steps} step(s){_chunks_msg}." + _debate_msg,
-                )
-                _publish_next_pipeline_suggestions(_res_exec_result, goal_hint=_exec_plan.get("goal", ""))
-            _publish_execution_trace_in_chat(_res_exec_result)
-            if _debate_file:
-                _publish_debate_in_chat(_debate_file)
-        else:
-            chat_add("assistant", _resume_reply)
-            _publish_execution_trace_in_chat(_res_exec_result)
+            _res_exec_status.update(label=f"✅ Plano concluído ou pausado", state="complete")
+
+        # Pós-processamento do resultado acumulado
+        _reload_plan_from_store(_active_pid, _resume_persona)
+        _last_status = st.session_state.open_plans[_active_pid].get("state", "")
+        
+        if _last_status == "done":
+             chat_add("assistant", f"✅ **Plano concluído!** {_total_steps} step(s) processados.")
+        elif _last_status == "standby":
+             _q = st.session_state.open_plans[_active_pid].get("pending_reason", "Aguardando input...")
+             chat_add("assistant", f"⏸ **Plano em standby.**\n\n**Pergunta:** {_q}")
+        
+        st.rerun()
     else:
         chat_add("assistant", _resume_reply)
     st.rerun()
@@ -2234,6 +2252,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     "--plan-id", _new_plan_id,
                     "--persona", _exec_persona,
                     timeout=3600 if _active_room == "sala_de_debates" else 600,
+                    enable_half_timeout_prompt=True,
                 )
                 # Mostra steps executados no card
                 _exec_steps_run = _exec_result.get("steps_run", [])
