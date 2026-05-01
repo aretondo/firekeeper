@@ -349,14 +349,34 @@ def _guard_reasoner_completion(
     }
 
 
-def _resolve_downloaded_file_from_batch(cfg: dict[str, Any], persona: str, batch_id: str) -> str:
-    """Tenta descobrir downloaded_file no batch manifest (primeiro item done com arquivo)."""
+def _resolve_downloaded_file_from_batch(
+    cfg: dict[str, Any],
+    persona: str,
+    batch_id: str,
+    item_index: str | int | None = None,
+) -> str:
+    """Tenta descobrir downloaded_file no batch manifest.
+
+    Prioriza o item_index quando fornecido (execução incremental por item).
+    """
     if not cfg or not persona or not batch_id:
         return ""
     try:
         from batch_manager import AppConfig as _BatchCfg, load_batch as _load_batch
 
         batch = _load_batch(batch_id, persona, _BatchCfg())
+        if item_index is not None and str(item_index).strip() != "":
+            try:
+                _idx = int(str(item_index).strip())
+                if 0 <= _idx < len(batch.get("items", [])):
+                    _item = batch["items"][_idx]
+                    _tasks = _item.get("tasks", {}) or {}
+                    _downloaded = (_item.get("downloaded_file") or "").strip()
+                    if _downloaded and _tasks.get("download") == "done":
+                        return _downloaded
+            except Exception:
+                pass
+
         for item in batch.get("items", []):
             tasks = item.get("tasks", {}) or {}
             downloaded = (item.get("downloaded_file") or "").strip()
@@ -386,6 +406,107 @@ def _resolve_downloaded_file_from_result(result: dict[str, Any], cfg: dict[str, 
     if batch_id:
         return _resolve_downloaded_file_from_batch(cfg, persona, batch_id)
     return ""
+
+
+def _resolve_batch_item(cfg: dict[str, Any], persona: str, batch_id: str, item_index: str | int | None) -> dict[str, Any] | None:
+    if not cfg or not persona or not batch_id or item_index is None or str(item_index).strip() == "":
+        return None
+    try:
+        from batch_manager import AppConfig as _BatchCfg, load_batch as _load_batch
+
+        batch = _load_batch(batch_id, persona, _BatchCfg())
+        idx = int(str(item_index).strip())
+        items = batch.get("items", [])
+        if 0 <= idx < len(items):
+            return items[idx]
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_raw_file_from_batch(cfg: dict[str, Any], persona: str, batch_id: str, item_index: str | int | None) -> str:
+    item = _resolve_batch_item(cfg, persona, batch_id, item_index)
+    if not item:
+        return ""
+    outputs = item.get("tool_outputs", {}) if isinstance(item.get("tool_outputs"), dict) else {}
+    transcribe = outputs.get("transcribe", {}) if isinstance(outputs.get("transcribe"), dict) else {}
+    raw_file = str(transcribe.get("raw_file") or transcribe.get("file") or "").strip()
+    return raw_file
+
+
+def _resolve_md_file_from_batch(cfg: dict[str, Any], persona: str, batch_id: str, item_index: str | int | None) -> str:
+    item = _resolve_batch_item(cfg, persona, batch_id, item_index)
+    if not item:
+        return ""
+    outputs = item.get("tool_outputs", {}) if isinstance(item.get("tool_outputs"), dict) else {}
+    interpret = outputs.get("interpret", {}) if isinstance(outputs.get("interpret"), dict) else {}
+    fmt = outputs.get("format", {}) if isinstance(outputs.get("format"), dict) else {}
+    md_file = str(interpret.get("file") or fmt.get("file") or "").strip()
+    return md_file
+
+
+def _resolve_doc_id_from_markdown(cfg: dict[str, Any], md_file: str) -> str:
+    if not cfg or not md_file:
+        return ""
+    try:
+        p = Path(md_file)
+        if not p.is_absolute():
+            p = cfg["root"] / p
+        if not p.exists():
+            return ""
+        text = p.read_text(encoding="utf-8")
+        # Procura id no frontmatter YAML
+        m = re.search(r"^---\s*\n(.*?)\n---", text, flags=re.DOTALL | re.MULTILINE)
+        if not m:
+            return ""
+        front = m.group(1)
+        mid = re.search(r"^id:\s*['\"]?([^'\"\n]+)['\"]?\s*$", front, flags=re.MULTILINE)
+        if not mid:
+            return ""
+        return mid.group(1).strip()
+    except Exception:
+        return ""
+
+
+def _hydrate_context_for_step(
+    context: dict[str, Any],
+    tool_name: str,
+    cli_args: dict[str, Any],
+    persona: str,
+    cfg: dict[str, Any],
+) -> None:
+    """Rehidrata contexto entre chamadas incrementais (--limit 1).
+
+    Sem isso, placeholders como {downloaded_file} ficam sem valor na próxima execução.
+    """
+    batch_id = str(cli_args.get("batch_id") or context.get("batch_id") or "").strip()
+    item_index = cli_args.get("item_index", context.get("item_index", ""))
+
+    if batch_id:
+        context["batch_id"] = batch_id
+    if item_index is not None and str(item_index).strip() != "":
+        context["item_index"] = str(item_index)
+
+    if batch_id and not context.get("downloaded_file"):
+        _downloaded = _resolve_downloaded_file_from_batch(cfg, persona, batch_id, item_index)
+        if _downloaded:
+            context["downloaded_file"] = _downloaded
+
+    if batch_id and tool_name in {"content_classifier", "formatter", "interpreter"} and not context.get("raw_file"):
+        _raw = _resolve_raw_file_from_batch(cfg, persona, batch_id, item_index)
+        if _raw:
+            context["raw_file"] = _raw
+
+    if batch_id and tool_name in {"interpreter", "persona_memory_sync", "ingestor", "semantic_validator"} and not context.get("md_file"):
+        _md = _resolve_md_file_from_batch(cfg, persona, batch_id, item_index)
+        if _md:
+            context["md_file"] = _md
+
+    if tool_name == "semantic_validator" and not context.get("doc_id"):
+        _md_file = str(context.get("md_file") or cli_args.get("file") or "").strip()
+        _doc_id = _resolve_doc_id_from_markdown(cfg, _md_file)
+        if _doc_id:
+            context["doc_id"] = _doc_id
 
 
 def _extract_step_telemetry(tool_name: str, result: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -750,6 +871,8 @@ def execute_meta_plan(
         if tool_name in _PERSONA_TOOLS:
             raw_args.setdefault("persona", persona)
 
+        cli_args = _substitute_template_vars(raw_args, context)
+        _hydrate_context_for_step(context, tool_name, cli_args, persona, cfg)
         cli_args = _substitute_template_vars(raw_args, context)
 
         # Detecta placeholders não resolvidos (ex: file="<caminho_do_arquivo.mp3>")
