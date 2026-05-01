@@ -1317,10 +1317,12 @@ def execute_meta_plan(
                         metadata=plan.get("metadata")
                     )
                     
-                    # Atualizamos o estado local do loop para refletir a nova realidade
+                    # Atualizamos o estado local do loop para refletir a nova realidade.
+                    # Importante: i deve voltar para 0. Se usar -1, Python acessa remaining[-1]
+                    # no próximo ciclo e começa pelo último step (semantic_validator), quebrando o fluxo.
                     all_steps = new_all_steps
                     remaining = expanded_steps
-                    i = -1 # O loop while vai incrementar i e começar no primeiro item de expanded_steps
+                    i = 0
                     continue
                 
             except Exception as e:
