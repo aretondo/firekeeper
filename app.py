@@ -176,10 +176,32 @@ def _reload_plan_from_store(plan_id: str, persona: str) -> dict:
         sys.path.insert(0, str(TOOLS_DIR))
         from plan_store import load_plan as _lp
         updated = _lp(plan_id, persona)
+        updated = _sanitize_plan_consistency(plan_id, persona, updated)
         st.session_state.open_plans[plan_id] = updated
         return updated
     except Exception:
         return st.session_state.open_plans.get(plan_id, {})
+
+
+def _sanitize_plan_consistency(plan_id: str, persona: str, plan: dict) -> dict:
+    """Sanity check: evita estado 'done' quando ainda há steps pendentes."""
+    if not plan:
+        return plan
+    state = str(plan.get("state", "")).strip().lower()
+    steps = plan.get("steps", []) or []
+    has_pending = any(str(s.get("status", "pending")).strip() == "pending" for s in steps)
+    if state == "done" and has_pending:
+        try:
+            sys.path.insert(0, str(TOOLS_DIR))
+            from plan_store import update_plan_state as _ups
+            reason = "Sanity check automático: estado done com steps pendentes; voltando para running."
+            _ups(plan_id, persona, "running", pending_reason=reason)
+            plan["state"] = "running"
+            plan["pending_reason"] = reason
+            st.session_state.setdefault("_sanity_fixed_plans", set()).add(plan_id)
+        except Exception:
+            pass
+    return plan
 
 
 def _load_debate_markdown(path_str: str) -> str:
@@ -343,6 +365,7 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
 
         with st.status(f"⚙️ Retomando plano `{plan_id}`...", expanded=True):
             _exec_progress_ph = st.empty()
+            _exec_live_steps_ph = st.empty()
             _exec_result = run_tool_streaming(
                 _exec_progress_ph,
                 str(TOOLS_DIR / "executor.py"),
@@ -350,8 +373,11 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
                 "--persona", persona,
                 timeout=_timeout,
                 enable_half_timeout_prompt=True,
+                step_log_placeholder=_exec_live_steps_ph,
+                reset_timeout_on_step=True,
             )
             _exec_progress_ph.empty()
+            _exec_live_steps_ph.empty()
 
             _exec_steps_run = _exec_result.get("steps_run", [])
             for _es in _exec_steps_run:
@@ -436,6 +462,8 @@ def run_tool_streaming(
     *args: str,
     timeout: int = 600,
     enable_half_timeout_prompt: bool = False,
+    step_log_placeholder=None,
+    reset_timeout_on_step: bool = False,
 ) -> dict:
     import re as _re
     import time
@@ -488,8 +516,25 @@ def run_tool_streaming(
     current_timeout = base_timeout
     half_prompted = False
     start = time.time()
+    window_start = start
+    active_step_pos: int | None = None
+    live_steps: list[dict[str, Any]] = []
+
+    def _render_live_steps() -> None:
+        if step_log_placeholder is None:
+            return
+        lines = ["**Steps em execução (tempo real):**"]
+        for s in live_steps[-10:]:
+            icon = {"running": "⚙️", "done": "✅", "error": "❌", "skipped": "⏭️"}.get(s.get("status", "running"), "⚙️")
+            lines.append(f"- {icon} {s.get('title', '?')}")
+        step_log_placeholder.markdown("\n".join(lines))
+
+    step_re = _re.compile(r"STEP\s+(\d+):\s+(.*)")
+
     while proc.poll() is None:
-        elapsed = time.time() - start
+        now = time.time()
+        elapsed_total = now - start
+        elapsed_window = now - window_start
 
         # Interrupção manual solicitada pelo usuário no botão "Parar"
         if st.session_state.get("stop_requested"):
@@ -499,17 +544,17 @@ def run_tool_streaming(
             return {"error": "Execução interrompida pelo usuário.", "step": "app"}
 
         # Na metade do timeout, pergunta na caixa de execução e amplia a janela em +timeout/2
-        if enable_half_timeout_prompt and not half_prompted and elapsed >= half_timeout:
+        if enable_half_timeout_prompt and not half_prompted and elapsed_window >= half_timeout:
             half_prompted = True
             current_timeout += half_timeout
             progress_placeholder.caption(
                 f"⏱️ Metade do tempo atingida ({half_timeout}s de {base_timeout}s). "
                 f"Deseja continuar a execução? Clique em ⏹ Parar para interromper. "
                 f"Sem interrupção, estendi automaticamente em +{half_timeout}s "
-                f"(novo limite: {current_timeout}s)."
+                f"(novo limite para este passo: {current_timeout}s)."
             )
 
-        if elapsed > current_timeout:
+        if elapsed_window > current_timeout:
             proc.kill()
             stdout_done.wait(timeout=3)
             return {"error": f"Tempo limite atingido ({current_timeout}s).", "step": "app"}
@@ -521,11 +566,33 @@ def run_tool_streaming(
             pass
         if last_line:
             clean = last_line.strip()
+            m_step = step_re.search(clean)
+            if m_step:
+                _step_title = m_step.group(2).strip()
+                if active_step_pos is not None and 0 <= active_step_pos < len(live_steps):
+                    if live_steps[active_step_pos].get("status") == "running":
+                        live_steps[active_step_pos]["status"] = "done"
+                live_steps.append({"title": _step_title, "status": "running"})
+                active_step_pos = len(live_steps) - 1
+                _render_live_steps()
+
+                if reset_timeout_on_step:
+                    window_start = now
+                    current_timeout = base_timeout
+                    half_prompted = False
+
+            if "result   : status=done" in clean and active_step_pos is not None:
+                live_steps[active_step_pos]["status"] = "done"
+                _render_live_steps()
+            elif "result   : status=error" in clean and active_step_pos is not None:
+                live_steps[active_step_pos]["status"] = "error"
+                _render_live_steps()
+
             if "%" in clean and "|" in clean:
                 pct_part = clean.split("%")[0].strip()
                 try:
                     pct = int(float(pct_part))
-                    elapsed_int = int(elapsed)
+                    elapsed_int = int(elapsed_total)
                     progress_placeholder.caption(f"⏳ {pct}% concluído ({elapsed_int}s)")
                 except ValueError:
                     progress_placeholder.caption(f"⏳ {clean}")
@@ -1656,7 +1723,13 @@ with col_exec:
 
     if _active_plan_id and _active_plan_id in _open_plans:
         _plan = _open_plans[_active_plan_id]
+        _plan_persona = _plan.get("persona") or st.session_state.active_persona
+        _plan = _sanitize_plan_consistency(_active_plan_id, _plan_persona, _plan)
         _state = _plan.get("state", "")
+        _steps_preview = _plan.get("steps", [])
+        _pending_count = sum(1 for s in _steps_preview if s.get("status", "pending") == "pending")
+        if str(_state).strip().lower() == "done" and _pending_count > 0:
+            st.warning("⚠️ Sanity check: plano marcado como done, mas ainda há steps pendentes. Estado corrigido para running.")
         _state_icon = {
             "planning": "🧠",
             "running": "⚙️",
@@ -1667,8 +1740,6 @@ with col_exec:
         }.get(_state, "❓")
         st.markdown(f"**{_state_icon} {_plan.get('goal', _active_plan_id)[:60]}**")
         st.caption(f"ID: `{_active_plan_id}` · Estado: **{_state}**")
-        _plan_persona = _plan.get("persona") or st.session_state.active_persona
-        _steps_preview = _plan.get("steps", [])
         _has_pending_steps = any(s.get("status", "pending") == "pending" for s in _steps_preview)
 
         _ctrl_col_stop, _ctrl_col_resume = st.columns(2)
@@ -2380,6 +2451,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
             _exec_persona = _new_plan.get("persona") or _plan_persona
             with st.status(f"⚙️ Executando plano `{_new_plan_id}`...", expanded=True) as _exec_status:
                 _exec_progress_ph = st.empty()
+                _exec_live_steps_ph = st.empty()
                 _exec_result = run_tool_streaming(
                     _exec_progress_ph,
                     str(TOOLS_DIR / "executor.py"),
@@ -2387,6 +2459,8 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     "--persona", _exec_persona,
                     timeout=3600 if _active_room == "sala_de_debates" else 600,
                     enable_half_timeout_prompt=True,
+                    step_log_placeholder=_exec_live_steps_ph,
+                    reset_timeout_on_step=True,
                 )
                 # Mostra steps executados no card
                 _exec_steps_run = _exec_result.get("steps_run", [])
@@ -2395,6 +2469,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}")
                     if _es.get("preview"):
                         st.caption(_es.get("preview"))
+                _exec_live_steps_ph.empty()
             _exec_status_val = _exec_result.get("status", "")
             st.session_state["last_tools_trace"] = _exec_result.get("steps_run", []) or []
             st.session_state["last_tools_trace_plan_id"] = _new_plan_id
