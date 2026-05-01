@@ -106,7 +106,13 @@ def _has_placeholder(cli_args: dict[str, Any]) -> list[str]:
     """Retorna lista de chaves cujos valores ainda são placeholders (<...>)."""
     placeholders = []
     for k, v in cli_args.items():
-        if isinstance(v, str) and v.startswith("<") and v.endswith(">"):
+        if not isinstance(v, str):
+            continue
+        if v.startswith("<") and v.endswith(">"):
+            placeholders.append(f"{k}={v}")
+            continue
+        # Também bloqueia placeholders de template não resolvidos, ex: {doc_id}
+        if re.fullmatch(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", v):
             placeholders.append(f"{k}={v}")
     return placeholders
 
@@ -563,6 +569,9 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
             context["md_file"] = result["markdown_file"]
     elif tool_name == "ingestor":
         context["chunks_inserted"] = context.get("chunks_inserted", 0) + result.get("chunks_inserted", 0)
+        _doc_id = str(result.get("doc_id", "")).strip()
+        if _doc_id:
+            context["doc_id"] = _doc_id
     elif tool_name == "source_classifier":
         sources = result.get("sources", [])
         if sources:
