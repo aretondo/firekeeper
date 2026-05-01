@@ -64,6 +64,8 @@ def load_config() -> dict[str, Any]:
             "interpreter": int(os.getenv("INTERPRETER_TIMEOUT", "600")),
             "ingestor": int(os.getenv("INGESTOR_TIMEOUT", "240")),
             "debate_builder": int(os.getenv("DEBATE_BUILDER_TIMEOUT", "900")),
+            "downloader": int(os.getenv("DOWNLOADER_TIMEOUT", "900")),
+            "site_analyzer": int(os.getenv("SITE_ANALYZER_TIMEOUT", "300")),
             "default": int(os.getenv("TOOL_DEFAULT_TIMEOUT", "300")),
         },
     }
@@ -107,10 +109,14 @@ def _has_placeholder(cli_args: dict[str, Any]) -> list[str]:
 _TOOL_VALID_ARGS: dict[str, set[str]] = {
     "uploader":          {"file", "persona", "type", "pages_per_section", "chars_per_section"},
     "transcriber":       {"input", "persona", "model", "device", "no_vad", "force"},
-    "formatter":         {"batch_id", "item_index", "persona", "title", "notes", "extra_tags"},
+    "formatter":         {"batch_id", "item_index", "persona", "title", "notes", "extra_tags", "raw_file"},
     "interpreter":       {"file", "batch_id", "item_index", "persona"},
     "ingestor":          {"file", "collection", "batch_id", "item_index"},
-    "downloader":        {"url", "persona"},
+    "downloader":        {"url", "persona", "resume", "batch_id", "item_index"},
+    "deduplicator":      {"url", "file", "persona"},
+    "vision_extractor":  {"file", "persona"},
+    "content_classifier": {"text", "file", "persona"},
+    "semantic_validator": {"file", "collection", "doc_id", "batch_id", "item_index"},
     "source_classifier": {"files", "urls", "text"},
     "persona_memory_sync": {"persona", "file", "batch_id", "item_index", "backfill"},
     "memory_profile":    {"persona", "query"},
@@ -413,6 +419,7 @@ def execute_plan(
     cfg: dict[str, Any],
     progress_cb: Callable[[str], None] | None = None,
     dry_run: bool = False,
+    limit: int = 0,
 ) -> dict[str, Any]:
     """Executa os steps do plano em ordem.
 
@@ -423,6 +430,7 @@ def execute_plan(
         cfg: configuração carregada via load_config()
         progress_cb: callback(msg) chamado antes de cada step (para UI)
         dry_run: se True, simula sem executar
+        limit: limite de steps a executar (0=sem limite)
 
     Returns:
         dict com status, steps executados e métricas
@@ -453,8 +461,11 @@ def execute_plan(
     steps_results: list[dict[str, Any]] = []
     chunks_inserted = 0
     has_error = False
+    
+    # Executa até o limite se definido
+    pipeline_to_run = pipeline if limit <= 0 else pipeline[:limit]
 
-    for step_def in pipeline:
+    for step_def in pipeline_to_run:
         tool_name = step_def.get("tool", "")
         produces_task = step_def.get("produces_task", "")
         raw_args = step_def.get("cli_args", {})
@@ -499,9 +510,13 @@ def execute_plan(
             elif tool_name == "ingestor":
                 chunks_inserted += result.get("chunks_inserted", 0)
             log(f"Step '{tool_name}' concluído: {step_status}")
+            
+    # Verifica se ainda faltam passos
+    remaining_steps = len(pipeline) - len(steps_results)
+    final_status = "error" if has_error else ("running" if remaining_steps > 0 else "done")
 
     return {
-        "status": "error" if has_error else "done",
+        "status": final_status,
         "batch_id": batch_id,
         "item_index": item_index,
         "steps_executed": len(steps_results),
@@ -580,6 +595,20 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
             context["debate_file"] = result.get("debate_file", "")
         if result.get("summary"):
             context["debate_summary"] = result.get("summary", "")
+    elif tool_name == "deduplicator":
+        context["duplicate"] = result.get("duplicate", False)
+        context["existing_doc_id"] = result.get("doc_id", "")
+    elif tool_name == "vision_extractor":
+        context["raw_text"] = result.get("description", "")
+        context["raw_file"] = result.get("description", "") # formatador espera raw_file ou text
+    elif tool_name == "content_classifier":
+        context["content_type"] = result.get("content_type", "")
+        context["use_interpreter"] = result.get("use_interpreter", True)
+        context["suggested_formatter_prompt"] = result.get("suggested_formatter_prompt", "")
+    elif tool_name == "semantic_validator":
+        context["validation_passed"] = result.get("passed", False)
+        context["validation_score"] = result.get("quality_score", 0)
+        context["validation_feedback"] = result.get("feedback", "")
 
 
 def execute_meta_plan(
@@ -588,6 +617,7 @@ def execute_meta_plan(
     cfg: dict[str, Any],
     progress_cb: Callable[[str], None] | None = None,
     dry_run: bool = False,
+    limit: int = 0,
 ) -> dict[str, Any]:
     """Executa um plano do meta_planner step-by-step com reflect loop ReAct.
 
@@ -674,14 +704,28 @@ def execute_meta_plan(
         "persona_memory_sync", "memory_profile",
         "sandbox_manager", "downloader", "source_classifier", "coder", "plan_store",
         "reasoner", "searcher", "web_searcher", "qa", "site_analyzer", "debate_builder",
+        "deduplicator", "content_classifier", "semantic_validator", "vision_extractor",
     }
 
     # Tools que aceitam --persona como argumento CLI
     _PERSONA_TOOLS = {"uploader", "transcriber", "formatter", "interpreter",
-                      "source_classifier", "coder", "plan_store", "persona_memory_sync", "memory_profile"}
+                      "source_classifier", "coder", "plan_store", "persona_memory_sync", "memory_profile",
+                      "deduplicator", "content_classifier", "vision_extractor", "downloader", "site_analyzer"}
     _INTERNAL_ONLY_TOOLS = {"meta_planner", "planner", "intent_parser", "tool_registry"}
 
+    executed_count = 0
     while i < len(remaining):
+        # Verifica limite de passos
+        if limit > 0 and executed_count >= limit:
+            update_plan_state(plan_id, persona, "running")
+            return {
+                "status": "running",
+                "plan_id": plan_id,
+                "steps_completed": steps_completed,
+                "chunks_inserted": chunks_total,
+                "steps_run": steps_run,
+            }
+
         step_def = remaining[i]
         tool_name = _normalize_tool_name(step_def.get("tool", ""))
         step_idx = step_def.get("step", i)
@@ -740,6 +784,16 @@ def execute_meta_plan(
                               step_index=step_idx, step_status="done")
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "done"})
             steps_completed += 1
+            executed_count += 1
+            i += 1
+            continue
+
+        # Lógica de pular interpreter se o content_classifier decidiu que não é necessário
+        if tool_name == "interpreter" and context.get("use_interpreter") is False:
+            log(f"  interpreter pulado: content_classifier recomendou não usar (tipo={context.get('content_type')})")
+            update_plan_state(plan_id, persona, "running",
+                              step_index=step_idx, step_status="skipped")
+            steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "skipped"})
             i += 1
             continue
 
@@ -901,6 +955,21 @@ def execute_meta_plan(
         _enrich_meta_context(context, tool_name, result, cfg)
         chunks_total += result.get("chunks_inserted", 0)
         steps_completed += 1
+        executed_count += 1
+
+        # Interrompe se for duplicata
+        if tool_name == "deduplicator" and result.get("duplicate"):
+            log(f"  interrompendo: fonte já indexada (doc_id={result.get('doc_id')})")
+            update_plan_state(plan_id, persona, "done", pending_reason="Fonte já indexada (duplicata).")
+            return {
+                "status": "done",
+                "plan_id": plan_id,
+                "steps_completed": steps_completed,
+                "chunks_inserted": 0,
+                "steps_run": steps_run,
+                "duplicate": True,
+                "doc_id": result.get("doc_id"),
+            }
 
         # --- Reflect loop ReAct ---
         next_steps = remaining[i + 1:]
@@ -980,6 +1049,77 @@ def execute_meta_plan(
             else:
                 log(f"reflect inject: nenhum step válido injetado")
 
+        # Se o resultado for de uma ferramenta de batch (downloader), verifica se precisa expandir o plano
+        if tool_name == "downloader" and result.get("batch_processing") == "processing":
+            batch_id = result.get("batch_id")
+            total_items = result.get("total_items", 0)
+            log(f"  downloader detectou playlist/batch {batch_id} com {total_items} itens")
+            
+            from batch_manager import load_batch, AppConfig as BatchConfig
+            from pipeline_library import build_ingest_steps_for_pipeline
+            
+            try:
+                batch = load_batch(batch_id, persona, BatchConfig())
+                items = batch.get("items", [])
+                
+                # Injetar steps para CADA item da playlist
+                expanded_steps = []
+                current_step_idx = step_idx + 1
+                
+                for idx, item in enumerate(items):
+                    # Criamos um mini-pipeline para cada item
+                    item_url = item.get("url", "")
+                    item_steps = build_ingest_steps_for_pipeline(
+                        "media_url_ingest", item_url, persona, start_step=current_step_idx
+                    )
+                    
+                    for s in item_steps:
+                        s["title"] = f"[{idx+1}/{total_items}] {s['title']}"
+                        # Compactação: removemos a descrição para o YAML não ficar imenso
+                        s.pop("description", None)
+                        
+                        args = s.setdefault("cli_args", {})
+                        args["batch_id"] = batch_id
+                        args["item_index"] = str(idx)
+                        
+                        # Se for downloader, passamos a URL individual do item
+                        if s["tool"] == "downloader":
+                            args["url"] = item_url
+                            args["resume"] = batch_id
+                        
+                        expanded_steps.append(s)
+                        current_step_idx += 1
+                
+                if expanded_steps:
+                    # SUBSTITUIÇÃO: removemos todos os passos originais que viriam depois
+                    # e colocamos apenas a expansão detalhada.
+                    # 'all_steps' é a lista completa do plano original.
+                    new_all_steps = all_steps[:step_idx + 1] + expanded_steps
+                    
+                    log(f"  plano expandido e limpo: {len(expanded_steps)} novos steps substituíram os originais")
+                    
+                    # Atualiza o plano no storage
+                    from plan_store import save_plan
+                    save_plan(
+                        plan_id=plan_id,
+                        persona=persona,
+                        goal=plan.get("goal", ""),
+                        steps=new_all_steps,
+                        state="running",
+                        reasoning=f"Playlist expandida: {total_items} itens processados individualmente.",
+                        sources_received=plan.get("sources_received"),
+                        metadata=plan.get("metadata")
+                    )
+                    
+                    # Atualizamos o estado local do loop para refletir a nova realidade
+                    all_steps = new_all_steps
+                    remaining = expanded_steps
+                    i = -1 # O loop while vai incrementar i e começar no primeiro item de expanded_steps
+                    continue
+                
+            except Exception as e:
+                log(f"  erro ao expandir playlist: {e}")
+
         # continue → próximo step
         i += 1
 
@@ -1033,6 +1173,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--persona", required=True)
     parser.add_argument("--dry-run", action="store_true", help="Simula sem executar")
     parser.add_argument("--no-plan", action="store_true", help="Usa pipeline padrão sem chamar o planner")
+    parser.add_argument("--limit", type=int, default=0, help="Limite de steps a executar (0=sem limite)")
     return parser.parse_args()
 
 
@@ -1049,6 +1190,7 @@ def main() -> None:
             persona=args.persona,
             cfg=cfg,
             dry_run=args.dry_run,
+            limit=args.limit,
         )
         emit(result)
         return
@@ -1100,6 +1242,7 @@ def main() -> None:
         persona=args.persona,
         cfg=cfg,
         dry_run=args.dry_run,
+        limit=args.limit,
     )
     emit(result)
 

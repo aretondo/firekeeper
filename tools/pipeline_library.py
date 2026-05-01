@@ -13,27 +13,33 @@ from pathlib import Path
 PIPELINE_COLLECTION: dict[str, dict[str, object]] = {
     "local_media_ingest": {
         "label": "Local media ingest",
-        "description": "Local audio/video file -> upload, transcribe, format, interpret, sync persona memory, index.",
+        "description": "Local audio/video file -> upload, deduplicate, transcribe, classify content, format, interpret (cond), sync, index, validate.",
         "source_types": ["audio_file", "video_file"],
-        "tools": ["uploader", "transcriber", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
+        "tools": ["uploader", "deduplicator", "transcriber", "content_classifier", "formatter", "interpreter", "persona_memory_sync", "ingestor", "semantic_validator"],
     },
     "media_url_ingest": {
         "label": "Remote media ingest",
-        "description": "Remote media URL -> download, transcribe, format, interpret, sync persona memory, index.",
+        "description": "Remote media URL -> download, deduplicate, transcribe, classify content, format, interpret (cond), sync, index, validate.",
         "source_types": ["youtube", "soundcloud", "youtube_playlist", "soundcloud_playlist", "media_url"],
-        "tools": ["downloader", "transcriber", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
+        "tools": ["downloader", "deduplicator", "transcriber", "content_classifier", "formatter", "interpreter", "persona_memory_sync", "ingestor", "semantic_validator"],
     },
     "local_document_ingest": {
         "label": "Local document ingest",
-        "description": "Local document/text -> upload, format, interpret, sync persona memory, index.",
+        "description": "Local document/text -> upload, deduplicate, classify content, format, interpret (cond), sync, index, validate.",
         "source_types": ["pdf", "text_file", "spreadsheet"],
-        "tools": ["uploader", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
+        "tools": ["uploader", "deduplicator", "content_classifier", "formatter", "interpreter", "persona_memory_sync", "ingestor", "semantic_validator"],
     },
     "webpage_ingest": {
         "label": "Webpage ingest",
-        "description": "Web page URL -> download/crawl, format, interpret, sync persona memory, index.",
+        "description": "Web page URL -> site_analyzer, deduplicate, classify content, format, interpret (cond), sync, index, validate.",
         "source_types": ["webpage"],
-        "tools": ["downloader", "formatter", "interpreter", "persona_memory_sync", "ingestor"],
+        "tools": ["site_analyzer", "deduplicator", "content_classifier", "formatter", "interpreter", "persona_memory_sync", "ingestor", "semantic_validator"],
+    },
+    "image_ingest": {
+        "label": "Image ingest",
+        "description": "Image file -> upload/download, vision extraction, format, index.",
+        "source_types": ["image"],
+        "tools": ["uploader", "vision_extractor", "formatter", "ingestor"],
     },
     "atelier_memory_overview": {
         "label": "Atelier memory overview",
@@ -78,6 +84,7 @@ SOURCE_TYPE_TO_PIPELINE = {
     "text_file": "local_document_ingest",
     "spreadsheet": "local_document_ingest",
     "webpage": "webpage_ingest",
+    "image": "image_ingest",
 }
 
 
@@ -147,16 +154,28 @@ def build_ingest_steps_for_pipeline(
             steps.append(_step(tool, f"Baixar fonte remota: {fname}", "Baixa mídia ou conteúdo remoto e cria batch.", {"url": src, "persona": persona}, "downloaded_file", depends))
         elif tool == "uploader":
             steps.append(_step(tool, f"Registrar arquivo local: {fname}", "Registra arquivo local para processamento.", {"file": src, "persona": persona, "type": "auto"}, "batch_id", depends))
+        elif tool == "site_analyzer":
+            steps.append(_step(tool, f"Analisar website: {fname}", "Extrai conteúdo e capturas de tela da página web.", {"url": src, "persona": persona}, "batch_id", depends))
+        elif tool == "deduplicator":
+            steps.append(_step(tool, f"Verificar duplicata: {fname}", "Verifica se a URL ou arquivo já foi indexado anteriormente.", {"url": src, "persona": persona}, "duplicate_check", depends))
         elif tool == "transcriber":
             steps.append(_step(tool, f"Transcrever conteúdo: {fname}", "Transcreve áudio ou vídeo para texto bruto.", {"input": "{downloaded_file}", "persona": persona}, "raw_file", depends))
+        elif tool == "vision_extractor":
+            steps.append(_step(tool, f"Analisar imagem: {fname}", "Gera descrição textual da imagem usando visão computacional.", {"file": src, "persona": persona}, "raw_text", depends))
+        elif tool == "content_classifier":
+            steps.append(_step(tool, f"Classificar conteúdo: {fname}", "Analisa o tipo de conteúdo para otimizar formatação e interpretação.", {"file": "{raw_file}", "persona": persona}, "content_metadata", depends))
         elif tool == "formatter":
-            steps.append(_step(tool, f"Formatar conteúdo: {fname}", "Converte conteúdo bruto em markdown estruturado.", {"batch_id": "{batch_id}", "item_index": "0", "persona": persona}, "md_file", depends))
+            # formatter args can now include suggestions from content_classifier
+            # raw_file is passed as template so executor can resolve actual path from transcriber output
+            steps.append(_step(tool, f"Formatar conteúdo: {fname}", "Converte conteúdo bruto em markdown estruturado.", {"batch_id": "{batch_id}", "item_index": "0", "persona": persona, "prompt_hint": "{suggested_formatter_prompt}", "raw_file": "{raw_file}"}, "md_file", depends))
         elif tool == "interpreter":
             steps.append(_step(tool, f"Interpretar markdown: {fname}", "Enriquece metadados e interpretação do markdown.", {"file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0", "persona": persona}, "md_file", depends))
         elif tool == "persona_memory_sync":
             steps.append(_step(tool, f"Sincronizar memória da persona: {fname}", "Registra aprendizado no personas/<persona>.md e reindexa arquivo da persona.", {"persona": persona, "file": "{md_file}", "batch_id": "{batch_id}", "item_index": "0"}, "persona_memory", depends))
         elif tool == "ingestor":
             steps.append(_step(tool, f"Indexar na memória: {fname}", "Indexa o conteúdo final na coleção da persona.", {"file": "{md_file}", "collection": persona, "batch_id": "{batch_id}"}, "indexed_chunks", depends))
+        elif tool == "semantic_validator":
+            steps.append(_step(tool, f"Validar qualidade: {fname}", "Valida se os chunks indexados representam fielmente o original.", {"file": "{md_file}", "collection": persona, "doc_id": "{doc_id}"}, "validation_result", depends))
         last_idx = current
         current += 1
 

@@ -168,11 +168,17 @@ def _extract_metadata_llm(text_sample: str, cfg: dict[str, Any], source_type: st
     user_label = "Texto" if is_text_doc else "Transcrição"
 
     log_stderr(f"chamando ollama ({cfg['ollama_metadata_model']}) para extração de metadata (source_type={source_type})")
+    
+    prompt_hint = cfg.get("prompt_hint", "")
+    content_query = f"{user_label}:\n{sample}"
+    if prompt_hint:
+        content_query = f"HINT: {prompt_hint}\n\n" + content_query
+
     resp = ollama_sdk.chat(
         model=cfg["ollama_metadata_model"],
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"{user_label}:\n{sample}"},
+            {"role": "user", "content": content_query},
         ],
         format="json",
         options={"temperature": 0},
@@ -256,8 +262,55 @@ def read_batch_item(batch_id: str, item_index: int, persona: str, cfg: dict[str,
     transcribe_out = outputs.get("transcribe", {})
 
     raw_file = transcribe_out.get("raw_file", "")
+
+    # Bypass direto: se o executor já sabe o caminho do arquivo de transcrição, usa diretamente
+    raw_file_override = cfg.get("raw_file_override", "").strip()
+    if raw_file_override:
+        candidate = Path(raw_file_override)
+        if not candidate.is_absolute():
+            candidate = cfg["root"] / candidate
+        if candidate.exists():
+            log_stderr(f"raw_file via override direto: {raw_file_override}")
+            item["title"] = item.get("title") or candidate.stem
+            item["slug"] = item.get("slug") or candidate.stem
+            item["url"] = item.get("url", "")
+            return {
+                "batch_id": batch_id,
+                "item_index": item_index,
+                "persona": persona,
+                "title": item.get("title", candidate.stem),
+                "slug": item.get("slug", candidate.stem),
+                "url": item.get("url", ""),
+                "source_type": item.get("source_type", "url"),
+                "created": batch.get("created", str(date.today())),
+                "raw_file": candidate,
+            }
+        log_stderr(f"raw_file_override '{raw_file_override}' não encontrado, continuando busca normal")
+
+    # Heurística de resiliência: se não está no manifest ou a pasta do batch mudou ligeiramente
     if not raw_file:
-        emit_error(f"Item {item_index} do batch '{batch_id}' não tem raw_file em tool_outputs.transcribe. Execute o transcriber primeiro.")
+        raw_persona_dir = cfg["root"] / cfg["data_dir"] / "raw" / persona
+        slug = item.get("slug", "")
+        
+        # 1. Tenta o caminho direto se a pasta existir
+        batch_dir = raw_persona_dir / batch_id
+        if not batch_dir.exists():
+            # 2. Se a pasta do batch_id não existe, busca a pasta MAIS RECENTE que contenha o arquivo do slug
+            log_stderr(f"Pasta do batch {batch_id} não encontrada. Buscando alternativa para o slug '{slug}'...")
+            possible_batches = sorted(raw_persona_dir.glob("202*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for pb in possible_batches[:5]: # Verifica os 5 últimos batches
+                candidates = list(pb.glob(f"{slug}*_raw.txt"))
+                if candidates:
+                    batch_dir = pb
+                    log_stderr(f"Batch alternativo encontrado: {pb.name}")
+                    break
+        
+        candidates = list(batch_dir.glob(f"{slug}*_raw.txt")) if batch_dir.exists() else []
+        if candidates:
+            raw_file = str(candidates[0].relative_to(cfg["root"]))
+            log_stderr(f"raw_file localizado: {raw_file}")
+        else:
+            emit_error(f"Item {item_index} ('{slug}') não encontrado no batch {batch_id} ou arredores. Verifique se o transcriber gerou o arquivo.")
 
     return {
         "batch_id": batch_id,
@@ -414,6 +467,8 @@ Exemplos:
     parser.add_argument("--title", default="", help="Sobrescreve o título extraído do batch (pre-flight override)")
     parser.add_argument("--notes", default="", help="Contexto extra do usuário, inserido como seção no markdown")
     parser.add_argument("--extra-tags", default="", help="Tags adicionais separadas por vírgula (complementam as da LLM)")
+    parser.add_argument("--prompt-hint", default="", help="Dica de prompt sugerida pelo content_classifier")
+    parser.add_argument("--raw-file", default="", help="Caminho direto do arquivo de transcrição (bypass da busca no batch)")
     return parser.parse_args()
 
 
@@ -424,6 +479,8 @@ def main() -> None:
     cfg["title_override"] = args.title.strip()
     cfg["notes"] = args.notes.strip()
     cfg["extra_tags"] = [t.strip() for t in args.extra_tags.split(",") if t.strip()]
+    cfg["prompt_hint"] = args.prompt_hint.strip()
+    cfg["raw_file_override"] = args.raw_file.strip()
     result = format_document(args.batch_id, args.item_index, args.persona, cfg)
     emit(result)
 

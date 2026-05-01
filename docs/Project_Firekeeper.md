@@ -27,20 +27,36 @@ O Firekeeper é um **app standalone Streamlit** (`app.py`) que orquestra um conj
 [Usuário]
     ↓ linguagem natural (chat único)
 [app.py — Streamlit]
-    ├─ intent_parser.py  (teach / ask / list / confirm / reject / create_persona)
-    ├─ Pipeline de Treino (áudio/vídeo):
-    │     downloader → transcriber → formatter → ingestor
+    ├─ intent_parser.py  (teach / ask / list / confirm / reject / create_persona / debate)
+    │     └─ recebe --chat-context para desambiguação via histórico recente
+    ├─ meta_planner.py   (orquestrador de planos)
+    │     ├─ Pipeline base canônica (pipeline_library.py)
+    │     ├─ HITL: pede confirmação quando confiança < high
+    │     └─ Sala de aula guard: bloqueia fontes de mídia fora do contexto
+    ├─ plan_store.py     (persistência dos planos em data/plans/<persona>/)
+    ├─ executor.py       (executa cada step com loop ReAct reflect)
+    │     ├─ Playlist expansion: detecta batch com múltiplos itens e expande o plano
+    │     ├─ Auto-remediação via coder.py quando steps falham
+    │     └─ post_pipeline_suggestions após conclusão
+    ├─ Pipeline de Treino (media_url — URL única):
+    │     downloader → deduplicator → transcriber → content_classifier → formatter → interpreter (cond) → persona_memory_sync → ingestor → semantic_validator
+    ├─ Pipeline de Treino (media_url — playlist):
+    │     downloader (playlist) → expand N×[downloader → deduplicator → transcriber → content_classifier → formatter → interpreter (cond) → persona_memory_sync → ingestor → semantic_validator]
+    ├─ Pipeline de Treino (documento local):
+    │     uploader → deduplicator → content_classifier → formatter → interpreter (cond) → persona_memory_sync → ingestor → semantic_validator
     ├─ Pipeline de Treino (website):
-    │     site_analyzer → formatter → ingestor
-    ├─ Pipeline de Upload (arquivo local):
-    │     uploader → [transcriber?] → formatter → ingestor
+    │     site_analyzer → deduplicator → content_classifier → formatter → interpreter (cond) → persona_memory_sync → ingestor → semantic_validator
+    ├─ Pipeline de Treino (imagem):
+    │     uploader → vision_extractor → formatter → ingestor
+    ├─ Pipeline Ateliê (consulta de memória):
+    │     memory_profile → reasoner → (opcional: debate_builder)
     └─ Pipeline de Invocação:
           qa.py → searcher.py → ChromaDB → Ollama LLM
 [Modelos locais — Ollama]
-    ├─ llama3.1:8b        (LLM principal — formatter, qa, intent_parser)
+    ├─ llama3.1:8b        (LLM principal — formatter, qa, intent_parser, meta_planner, content_classifier)
     ├─ nomic-embed-text  (embeddings 768-dim)
-    └─ llava-phi3 / llava:7b  (visão — site_analyzer, screenshots)
-[Whisper] (transcrição offline, sem Ollama)
+    └─ llava:7b           (visão — vision_extractor, site_analyzer)
+[Whisper] (transcrição offline local via Faster-Whisper)
 ```
 
 ### Personas
@@ -119,18 +135,31 @@ Todas as tools em `tools/` seguem o contrato: **argumentos CLI simples → JSON 
 
 | Tool | Função |
 | :--- | :--- |
-| `tools/intent_parser.py` | Interpreta mensagem em linguagem natural → JSON com action (teach/ask/list/confirm/reject/create_persona). |
+| `tools/intent_parser.py` | Interpreta mensagem em linguagem natural → JSON com action (teach/ask/list/confirm/reject/create_persona). Suporta `--chat-context` para desambiguação. |
+| `tools/meta_planner.py` | Orquestra a criação de planos de execução. HITL para confiança baixa. Guard rails por sala. |
+| `tools/plan_store.py` | Persistência e atualização de planos em `data/plans/<persona>/`. |
+| `tools/executor.py` | Executa planos step-a-step com loop ReAct reflect. Expande planos para playlists. |
+| `tools/pipeline_library.py` | Definições canônicas de pipelines de ingestão e suas tools. |
 | `tools/playlist_extractor.py` | Extrai URLs e títulos de playlist/canal (yt-dlp). Gera o batch manifest. |
 | `tools/downloader.py` | Baixa áudio/vídeo de URL via yt-dlp → MP3. Suporta playlist e retomada. |
 | `tools/transcriber.py` | Transcreve MP3 com Whisper local → `_raw.txt` + `_timestamp.txt`. VAD opcional. |
+| `tools/deduplicator.py` | Verifica se URL ou arquivo já foi indexado na collection da persona. |
+| `tools/content_classifier.py` | Classifica tipo de conteúdo e sugere hint de formatação para o formatter. |
 | `tools/site_analyzer.py` | Scraper headless (Playwright) + visão (Ollama) → extrai texto via DOM + screenshots. Segue links recursivamente. |
 | `tools/uploader.py` | Upload de arquivos locais (MP3, PDF, TXT, imagem) → cria batch manifest com itens seccionados. |
-| `tools/formatter.py` | Gera MD canônico com frontmatter YAML + extrai tags/resumo via LLM. Suporta texto, áudio e website. |
+| `tools/formatter.py` | Gera MD canônico com frontmatter YAML + extrai tags/resumo via LLM. Suporta `--raw-file` para bypass direto do arquivo de transcrição. |
+| `tools/interpreter.py` | Enriquece metadados e interpretação do markdown gerado pelo formatter. |
+| `tools/persona_memory_sync.py` | Registra aprendizado no arquivo da persona e reindexa. |
 | `tools/ingestor.py` | Chunking + embeddings (nomic-embed-text) → ChromaDB na collection da persona. |
+| `tools/semantic_validator.py` | Valida se os chunks indexados representam fielmente o conteúdo original. |
 | `tools/searcher.py` | Busca RAG em uma collection específica → JSON com chunks ranqueados por score. |
 | `tools/qa.py` | RAG completo: searcher + prompt + LLM → resposta em linguagem natural + sources. |
+| `tools/reasoner.py` | Raciocínio sobre memória da persona para consultas do Ateliê. |
+| `tools/memory_profile.py` | Gera perfil resumido da memória da persona para contexto do Ateliê. |
+| `tools/debate_builder.py` | Constrói debates estruturados entre personas. |
 | `tools/persona_manager.py` | Criar, listar e deletar personas (pasta, `personas/<nome>.md`, collection). Suporta `--description`. |
 | `tools/batch_manager.py` | Gerencia os manifests em YAML — fonte da verdade para tasks (`download`, `transcribe`, `format`, `chunk`, `embed`). |
+| `tools/coder.py` | Gera e executa scripts Python dinâmicos (sandbox) para auto-remediação de steps com falha. |
 
 ---
 
