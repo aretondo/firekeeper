@@ -1114,6 +1114,11 @@ def execute_meta_plan(
                 "output": str(result)[:300],
             },
         )
+        if 0 <= step_idx < len(all_steps):
+            all_steps[step_idx]["status"] = step_status
+            all_steps[step_idx]["elapsed_seconds"] = _elapsed
+            all_steps[step_idx]["started_at"] = _dt_started
+            all_steps[step_idx]["ended_at"] = _dt_ended
 
         _enrich_meta_context(context, tool_name, result, cfg)
         chunks_total += result.get("chunks_inserted", 0)
@@ -1299,8 +1304,17 @@ def execute_meta_plan(
                 if expanded_steps:
                     # SUBSTITUIÇÃO: removemos todos os passos originais que viriam depois
                     # e colocamos apenas a expansão detalhada.
-                    # 'all_steps' é a lista completa do plano original.
-                    new_all_steps = all_steps[:step_idx + 1] + expanded_steps
+                    # Importante: recarrega do disco para preservar status já atualizados
+                    # (evita regressão de voltar step 0 para pending).
+                    from plan_store import load_plan as _lp
+                    _fresh_plan = _lp(plan_id, persona)
+                    _fresh_steps = _fresh_plan.get("steps", []) or []
+                    if len(_fresh_steps) > step_idx:
+                        prefix_steps = _fresh_steps[:step_idx + 1]
+                    else:
+                        prefix_steps = all_steps[:step_idx + 1]
+
+                    new_all_steps = prefix_steps + expanded_steps
                     
                     log(f"  plano expandido e limpo: {len(expanded_steps)} novos steps substituíram os originais")
                     
@@ -1309,12 +1323,12 @@ def execute_meta_plan(
                     save_plan(
                         plan_id=plan_id,
                         persona=persona,
-                        goal=plan.get("goal", ""),
+                        goal=_fresh_plan.get("goal", plan.get("goal", "")),
                         steps=new_all_steps,
                         state="running",
                         reasoning=f"Playlist expandida: {total_items} itens processados individualmente.",
-                        sources_received=plan.get("sources_received"),
-                        metadata=plan.get("metadata")
+                        sources_received=_fresh_plan.get("sources_received", plan.get("sources_received")),
+                        metadata=_fresh_plan.get("metadata", plan.get("metadata"))
                     )
                     
                     # Atualizamos o estado local do loop para refletir a nova realidade.

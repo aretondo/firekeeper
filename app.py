@@ -411,6 +411,47 @@ def _pause_plan_from_exec_card(plan_id: str, persona: str) -> None:
         chat_add("assistant", f"❌ Não foi possível pausar o plano `{plan_id}`: {exc}")
 
 
+def _mark_plan_pending_from_step(plan_id: str, persona: str, step_index: int) -> None:
+    """Marca como pending todos os steps a partir do índice informado."""
+    try:
+        sys.path.insert(0, str(TOOLS_DIR))
+        from plan_store import load_plan as _lp
+        import yaml
+
+        plan = _lp(plan_id, persona)
+        steps = plan.get("steps", []) or []
+        if not (0 <= int(step_index) < len(steps)):
+            chat_add("assistant", f"❌ Step inválido para retomar a partir daqui: {step_index}.")
+            return
+
+        for idx, stp in enumerate(steps):
+            if idx >= int(step_index):
+                stp["status"] = "pending"
+                stp.pop("elapsed_seconds", None)
+                stp.pop("started_at", None)
+                stp.pop("ended_at", None)
+
+        plan["steps"] = steps
+        plan["state"] = "standby"
+        plan["pending_reason"] = f"Reprocessamento solicitado a partir do step {step_index}."
+        plan["updated"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+        plan_file = ROOT / "data" / "plans" / persona / f"{plan_id}.yaml"
+        plan_file.write_text(
+            yaml.dump(plan, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+
+        st.session_state.open_plans[plan_id] = plan
+        chat_add(
+            "assistant",
+            f"↺ Steps a partir de **{step_index}** foram marcados como pendentes no plano `{plan_id}`. "
+            "Clique em **Retomar** para continuar desse ponto.",
+        )
+    except Exception as exc:
+        chat_add("assistant", f"❌ Não foi possível preparar reprocessamento do plano `{plan_id}`: {exc}")
+
+
 def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=None) -> None:
     """Retoma execução de um plano diretamente pelo card de execução."""
     if not plan_id:
@@ -1888,7 +1929,7 @@ with col_exec:
 
         _steps = _plan.get("steps", [])
         if _steps:
-            for _s in _steps:
+            for _idx, _s in enumerate(_steps):
                 _si = {
                     "pending": "⏳",
                     "done": "✅",
@@ -1897,7 +1938,23 @@ with col_exec:
                     "skipped": "⏭️",
                 }.get(_s.get("status", "pending"), "⏳")
                 _timer = _format_step_timer(_s)
-                st.markdown(f"{_si} {_s.get('title') or _s.get('tool', '?')}{_timer}")
+                _col_step, _col_reset = st.columns([0.82, 0.18])
+                with _col_step:
+                    st.markdown(f"{_si} {_s.get('title') or _s.get('tool', '?')}{_timer}")
+                with _col_reset:
+                    if st.button(
+                        "↺ daqui",
+                        key=f"reset_from_{_active_plan_id}_{_idx}",
+                        use_container_width=True,
+                        disabled=_state in {"done", "cancelled"} or st.session_state.get("pipeline_running", False),
+                        help="Marca este step e todos os seguintes como pendentes",
+                    ):
+                        st.session_state["_resume_from_step_request"] = {
+                            "plan_id": _active_plan_id,
+                            "persona": _plan_persona,
+                            "step_index": _idx,
+                        }
+                        st.rerun()
             # Acumulado total de elapsed_seconds dos steps concluídos
             _done_statuses = {"done", "error", "skipped"}
             _total_elapsed = sum(
@@ -2084,6 +2141,15 @@ if st.session_state.get("_resume_plan_request"):
             _rq.get("persona", st.session_state.active_persona),
             status_container=col_chat,
         )
+    st.rerun()
+
+if st.session_state.get("_resume_from_step_request"):
+    _rq = st.session_state.pop("_resume_from_step_request")
+    _mark_plan_pending_from_step(
+        _rq.get("plan_id", ""),
+        _rq.get("persona", st.session_state.active_persona),
+        int(_rq.get("step_index", 0)),
+    )
     st.rerun()
 
 # ---------------------------------------------------------------------------
