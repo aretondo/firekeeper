@@ -957,9 +957,51 @@ def execute_meta_plan(
         steps_completed += 1
         executed_count += 1
 
-        # Interrompe se for duplicata
+        # Duplicata: em pipeline expandida por item, pula apenas o item atual.
+        # Em pipeline simples (sem item_index), pode encerrar o plano.
         if tool_name == "deduplicator" and result.get("duplicate"):
-            log(f"  interrompendo: fonte já indexada (doc_id={result.get('doc_id')})")
+            _item_idx = str(cli_args.get("item_index", "")).strip()
+            _doc_id = result.get("doc_id")
+            if _item_idx:
+                log(f"  duplicata no item {_item_idx} (doc_id={_doc_id}) — pulando steps restantes desse item")
+                k = i + 1
+                while k < len(remaining):
+                    _next = remaining[k]
+                    _next_item_idx = str((_next.get("cli_args", {}) or {}).get("item_index", "")).strip()
+                    if _next_item_idx != _item_idx:
+                        break
+                    _next_step_idx = _next.get("step", k)
+                    _next_title = _next.get("title") or _next.get("tool", "?")
+                    update_plan_state(
+                        plan_id,
+                        persona,
+                        "running",
+                        step_index=_next_step_idx,
+                        step_status="skipped",
+                        execution_entry={
+                            "event": f"step_{_next.get('tool','unknown')}",
+                            "status": "skipped",
+                            "output": f"Item {_item_idx} já indexado (doc_id={_doc_id}).",
+                        },
+                    )
+                    steps_run.append({
+                        "step": _next_step_idx,
+                        "tool": _next.get("tool", ""),
+                        "title": _next_title,
+                        "status": "skipped",
+                        "preview": f"item {_item_idx} duplicado (doc_id={_doc_id})",
+                        "tools_used": [_next.get("tool", "")],
+                        "model": "",
+                        "engine": "",
+                    })
+                    steps_completed += 1
+                    k += 1
+
+                # Salta para o próximo item (ou fim do plano)
+                i = k
+                continue
+
+            log(f"  interrompendo: fonte já indexada (doc_id={_doc_id})")
             update_plan_state(plan_id, persona, "done", pending_reason="Fonte já indexada (duplicata).")
             return {
                 "status": "done",
@@ -968,7 +1010,7 @@ def execute_meta_plan(
                 "chunks_inserted": 0,
                 "steps_run": steps_run,
                 "duplicate": True,
-                "doc_id": result.get("doc_id"),
+                "doc_id": _doc_id,
             }
 
         # --- Reflect loop ReAct ---

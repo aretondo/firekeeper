@@ -293,6 +293,109 @@ def _publish_execution_trace_in_chat(exec_result: dict) -> None:
     )
 
 
+def _open_plan_in_chat(plan_id: str, plan: dict) -> None:
+    """Publica no chat o contexto do plano selecionado (estado + próximos passos)."""
+    state = str(plan.get("state", "")).strip() or "unknown"
+    pending = [s for s in plan.get("steps", []) if s.get("status", "pending") == "pending"]
+    preview = pending[:8]
+    lines = [
+        f"📋 **Plano ativo no chat:** `{plan_id}`",
+        f"Estado atual: **{state}**",
+        f"Steps pendentes: **{len(pending)}**",
+    ]
+    if preview:
+        lines.append("\nPróximos passos:")
+        for s in preview:
+            lines.append(f"- {s.get('title') or s.get('tool', '?')}")
+        if len(pending) > len(preview):
+            lines.append("- ...")
+    chat_add("assistant", "\n".join(lines))
+
+
+def _pause_plan_from_exec_card(plan_id: str, persona: str) -> None:
+    """Pausa explicitamente o plano ativo pelo card de execução."""
+    try:
+        sys.path.insert(0, str(TOOLS_DIR))
+        from plan_store import update_plan_state as _ups
+
+        _ups(
+            plan_id,
+            persona,
+            "standby",
+            pending_reason="Pausado manualmente pelo usuário no card de execução.",
+        )
+        _reload_plan_from_store(plan_id, persona)
+        chat_add("assistant", f"⏸ Plano `{plan_id}` pausado manualmente.")
+    except Exception as exc:
+        chat_add("assistant", f"❌ Não foi possível pausar o plano `{plan_id}`: {exc}")
+
+
+def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
+    """Retoma execução de um plano diretamente pelo card de execução."""
+    _room = st.session_state.get("active_room", "sala_de_aula")
+    _timeout = 3600 if _room == "sala_de_debates" else 600
+
+    st.session_state.pipeline_running = True
+    try:
+        _plan_before = st.session_state.get("open_plans", {}).get(plan_id, {})
+        if _plan_before:
+            _open_plan_in_chat(plan_id, _plan_before)
+
+        with st.status(f"⚙️ Retomando plano `{plan_id}`...", expanded=True):
+            _exec_progress_ph = st.empty()
+            _exec_result = run_tool_streaming(
+                _exec_progress_ph,
+                str(TOOLS_DIR / "executor.py"),
+                "--plan-id", plan_id,
+                "--persona", persona,
+                timeout=_timeout,
+                enable_half_timeout_prompt=True,
+            )
+            _exec_progress_ph.empty()
+
+            _exec_steps_run = _exec_result.get("steps_run", [])
+            for _es in _exec_steps_run:
+                _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_es.get("status", ""), "⚙️")
+                st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}")
+
+        st.session_state["last_tools_trace"] = _exec_result.get("steps_run", []) or []
+        st.session_state["last_tools_trace_plan_id"] = plan_id
+        _updated = _reload_plan_from_store(plan_id, persona)
+        _open_plan_in_chat(plan_id, _updated)
+        _exec_status_val = (_exec_result.get("status") or "").strip()
+
+        if is_error(_exec_result):
+            chat_add("assistant", f"❌ Falha na execução do plano: {_exec_result['error']}")
+            _publish_execution_trace_in_chat(_exec_result)
+            return
+
+        if _exec_status_val == "standby":
+            _q = _exec_result.get("question", "") or _updated.get("pending_reason", "")
+            chat_add(
+                "assistant",
+                f"⏸ **Plano em standby.**\n\n**Pergunta:** {_q or 'Aguardando informações para continuar.'}",
+            )
+            _publish_execution_trace_in_chat(_exec_result)
+            return
+
+        if _exec_status_val == "done" or _updated.get("state") == "done":
+            _n_steps = _exec_result.get("steps_completed", 0)
+            _n_chunks = _exec_result.get("chunks_inserted", 0)
+            _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
+            chat_add("assistant", f"✅ **Plano concluído!** {_n_steps} step(s) processados{_chunks_msg}.")
+            _publish_execution_trace_in_chat(_exec_result)
+            return
+
+        _pending = [s for s in _updated.get("steps", []) if s.get("status", "pending") == "pending"]
+        chat_add(
+            "assistant",
+            f"▶️ Plano `{plan_id}` retomado. Ainda restam **{len(_pending)}** step(s) pendente(s).",
+        )
+        _publish_execution_trace_in_chat(_exec_result)
+    finally:
+        st.session_state.pipeline_running = False
+
+
 def run_tool(*args: str, timeout: int = 300) -> dict:
     cmd = [sys.executable] + [str(a) for a in args]
     tool_name = Path(args[0]).stem if args else "?"
@@ -1564,6 +1667,37 @@ with col_exec:
         }.get(_state, "❓")
         st.markdown(f"**{_state_icon} {_plan.get('goal', _active_plan_id)[:60]}**")
         st.caption(f"ID: `{_active_plan_id}` · Estado: **{_state}**")
+        _plan_persona = _plan.get("persona") or st.session_state.active_persona
+        _steps_preview = _plan.get("steps", [])
+        _has_pending_steps = any(s.get("status", "pending") == "pending" for s in _steps_preview)
+
+        _ctrl_col_stop, _ctrl_col_resume = st.columns(2)
+        with _ctrl_col_stop:
+            if st.button(
+                "⏹ Parar",
+                key=f"exec_stop_{_active_plan_id}",
+                use_container_width=True,
+                disabled=_state in {"done", "cancelled"},
+                help="Pausa o plano atual e marca como standby",
+            ):
+                if st.session_state.get("pipeline_running"):
+                    st.session_state.stop_requested = True
+                    chat_add("assistant", f"⏹ Solicitação de parada enviada para o plano `{_active_plan_id}`.")
+                else:
+                    _pause_plan_from_exec_card(_active_plan_id, _plan_persona)
+                st.rerun()
+
+        with _ctrl_col_resume:
+            if st.button(
+                "▶️ Retomar",
+                key=f"exec_resume_{_active_plan_id}",
+                use_container_width=True,
+                disabled=(not _has_pending_steps) or _state in {"done", "cancelled"} or st.session_state.get("pipeline_running", False),
+                help="Executa novamente o plano a partir dos steps pendentes",
+            ):
+                _resume_plan_from_exec_card(_active_plan_id, _plan_persona)
+                st.rerun()
+
         _steps = _plan.get("steps", [])
         if _steps:
             for _s in _steps:
