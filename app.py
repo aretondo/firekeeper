@@ -313,6 +313,20 @@ def _publish_execution_trace_in_chat(exec_result: dict) -> None:
             "collapsible_label": "Expandir rastro técnico",
         },
     )
+    # Card de código: exibe código gerado pelo coder (se algum step usou coder)
+    for _step in steps_run:
+        if _step.get("tool") == "coder" and _step.get("code_preview"):
+            _cname = _step.get("title") or "tool gerada"
+            _cpreview = _step["code_preview"]
+            chat_add(
+                "assistant",
+                f"💻 **Código gerado pelo Coder** — `{_cname}`\n\n"
+                f"Arquivo salvo em sandbox. Requer aprovação manual antes de ser executado.",
+                meta={
+                    "collapsible_markdown": f"```python\n{_cpreview}\n```",
+                    "collapsible_label": "Ver código gerado",
+                },
+            )
 
 
 def _open_plan_in_chat(plan_id: str, plan: dict) -> None:
@@ -594,6 +608,27 @@ def run_tool_streaming(
                     window_start = now
                     current_timeout = base_timeout
                     half_prompted = False
+
+            # Coder phase progress: atualiza título do step em execução
+            if "CODER_PHASE:" in clean and active_step_pos is not None and 0 <= active_step_pos < len(live_steps):
+                _phase_labels = {
+                    "spec": "🔍 Planejando spec...",
+                    "code": "⚙️ Gerando código...",
+                    "validate": "🔎 Validando código...",
+                    "test": "🧪 Testando importação...",
+                    "done": "✅ Código gerado",
+                }
+                _raw_phase = clean.split("CODER_PHASE:")[-1].strip().split(":")[0].lower()
+                _retry_n = ""
+                if "retry" in _raw_phase or "retry" in clean.split("CODER_PHASE:")[-1].lower():
+                    _retry_n = clean.split("CODER_PHASE:")[-1].strip()
+                    _phase_label = f"🔄 Retry {_retry_n}"
+                else:
+                    _phase_label = _phase_labels.get(_raw_phase, f"⚙️ {_raw_phase}")
+                _base_title = live_steps[active_step_pos].get("_base_title") or live_steps[active_step_pos].get("title", "coder")
+                live_steps[active_step_pos]["_base_title"] = _base_title
+                live_steps[active_step_pos]["title"] = f"{_base_title} · {_phase_label}"
+                _render_live_steps()
 
             if "result   : status=done" in clean and active_step_pos is not None:
                 live_steps[active_step_pos]["status"] = "done"
@@ -1742,6 +1777,15 @@ with col_exec:
         _state = _plan.get("state", "")
         _steps_preview = _plan.get("steps", [])
         _pending_count = sum(1 for s in _steps_preview if s.get("status", "pending") == "pending")
+        # Badge de inconsistência: exibe quando sanity check corrigiu o plano nesta sessão
+        if _active_plan_id in st.session_state.get("_sanity_fixed_plans", set()):
+            st.markdown(
+                "<div style='background:#7f1d1d;color:#fca5a5;border-radius:6px;"
+                "padding:4px 10px;font-size:0.8rem;margin-bottom:6px;'>"
+                "⚠️ <b>Inconsistente</b> — estado <code>done</code> com steps pendentes. Auto-corrigido para <code>running</code>."
+                "</div>",
+                unsafe_allow_html=True,
+            )
         if str(_state).strip().lower() == "done" and _pending_count > 0:
             st.warning("⚠️ Sanity check: plano marcado como done, mas ainda há steps pendentes. Estado corrigido para running.")
         _state_icon = {
@@ -1798,6 +1842,15 @@ with col_exec:
                 }.get(_s.get("status", "pending"), "⏳")
                 _timer = _format_step_timer(_s)
                 st.markdown(f"{_si} {_s.get('title') or _s.get('tool', '?')}{_timer}")
+            # Acumulado total de elapsed_seconds dos steps concluídos
+            _done_statuses = {"done", "error", "skipped"}
+            _total_elapsed = sum(
+                float(_s.get("elapsed_seconds") or 0)
+                for _s in _steps
+                if _s.get("status") in _done_statuses and _s.get("elapsed_seconds") is not None
+            )
+            if _total_elapsed > 0:
+                st.caption(f"⏱ Total: {_total_elapsed:.1f}s")
             _debate_file = _plan.get("debate_file", "")
             if _debate_file:
                 st.caption(f"📝 {_debate_file}")

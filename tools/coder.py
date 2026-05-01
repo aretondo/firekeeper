@@ -56,6 +56,7 @@ TOOL_META = {
 
 MAX_TOKENS_SPEC = 512
 MAX_TOKENS_CODE = 1200
+MAX_RETRIES = 2  # tentativas de regeração após falha de validação
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
 RESERVED = {"batch_manager", "tool_registry", "planner", "executor", "sandbox_manager",
             "meta_planner", "coder", "plan_store", "source_classifier", "intent_parser"}
@@ -156,6 +157,17 @@ def _validate_code(code: str, name: str) -> list[str]:
     return problems
 
 
+def _smoke_test_code(code: str) -> list[str]:
+    """Tenta compilar o código para detectar erros sem executá-lo."""
+    try:
+        compile(code, "<sandbox>", "exec")
+        return []
+    except SyntaxError as exc:
+        return [f"Erro de compilação: {exc}"]
+    except Exception as exc:
+        return [f"Erro inesperado na compilação: {exc}"]
+
+
 _SPEC_SYSTEM = """\
 Voce e um engenheiro de software especialista em Python.
 Sua tarefa e planejar (APENAS planejar, nao codificar) uma funcao Python simples.
@@ -207,6 +219,7 @@ def generate_tool(
         raise FileExistsError(f"Tool ja existe: {target_file}")
 
     # --- Fase 1: Spec ---
+    log(f"CODER_PHASE:spec")
     log("gerando spec...")
     spec_prompt = (
         f"Tool: {name}\nDescricao: {description}\n"
@@ -221,28 +234,54 @@ def generate_tool(
         spec = {"function_signature": f"def {name}(...)", "algorithm_steps": [logic],
                 "edge_cases": [], "stdlib_imports": []}
 
-    # --- Fase 2: Code ---
-    log("gerando codigo...")
     guidelines_file = sandbox_dir / "GUIDELINES.md"
     guidelines_hint = guidelines_file.read_text(encoding="utf-8")[:800] if guidelines_file.exists() else ""
-    code_prompt = (
-        f"Crie o arquivo tools/sandbox/{name}.py para a seguinte ferramenta:\n\n"
-        f"Nome: {name}\nDescricao: {description}\n"
-        f"Inputs: {json.dumps(inputs)}\nOutputs: {json.dumps(outputs)}\n"
-        f"Spec: {json.dumps(spec)}\n\n"
-        f"Diretrizes (extrato):\n{guidelines_hint}"
-    )
-    code_raw = _call_llm(code_prompt, _CODE_SYSTEM, cfg, MAX_TOKENS_CODE)
-    code = _extract_code_block(code_raw)
 
-    # --- Fase 3: Validate ---
-    log("validando codigo...")
-    problems = _validate_code(code, name)
-    if problems:
-        log(f"problemas encontrados: {problems}")
-        raise ValueError(f"Codigo gerado invalido: {'; '.join(problems)}")
+    # --- Fase 2: Code (com retry loop) ---
+    code = ""
+    all_problems: list[str] = []
+    for _attempt in range(1 + MAX_RETRIES):
+        if _attempt == 0:
+            log(f"CODER_PHASE:code")
+            log("gerando codigo...")
+            code_prompt = (
+                f"Crie o arquivo tools/sandbox/{name}.py para a seguinte ferramenta:\n\n"
+                f"Nome: {name}\nDescricao: {description}\n"
+                f"Inputs: {json.dumps(inputs)}\nOutputs: {json.dumps(outputs)}\n"
+                f"Spec: {json.dumps(spec)}\n\n"
+                f"Diretrizes (extrato):\n{guidelines_hint}"
+            )
+        else:
+            log(f"CODER_PHASE:retry:{_attempt}/{MAX_RETRIES}")
+            log(f"retry {_attempt}/{MAX_RETRIES}: problemas detectados: {all_problems}")
+            code_prompt = (
+                f"O codigo anterior para '{name}' apresentou os seguintes problemas:\n"
+                + "\n".join(f"- {p}" for p in all_problems)
+                + f"\n\nCorreja APENAS os problemas listados. Mantenha a logica original.\n"
+                f"Spec: {json.dumps(spec)}\n\nDiretrizes (extrato):\n{guidelines_hint}"
+            )
+
+        code_raw = _call_llm(code_prompt, _CODE_SYSTEM, cfg, MAX_TOKENS_CODE)
+        code = _extract_code_block(code_raw)
+
+        # --- Fase 3: Validate + Smoke test ---
+        log(f"CODER_PHASE:validate")
+        log("validando codigo...")
+        problems = _validate_code(code, name)
+        log(f"CODER_PHASE:test")
+        smoke = _smoke_test_code(code)
+        all_problems = problems + smoke
+
+        if not all_problems:
+            break
+        log(f"problemas encontrados (tentativa {_attempt+1}): {all_problems}")
+
+    if all_problems:
+        log(f"codigo invalido apos {1+MAX_RETRIES} tentativas: {all_problems}")
+        raise ValueError(f"Codigo gerado invalido: {'; '.join(all_problems)}")
 
     # --- Save ---
+    log(f"CODER_PHASE:done")
     target_file.write_text(code, encoding="utf-8")
     log(f"tool salva: {target_file}")
 

@@ -39,6 +39,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,6 +48,10 @@ from dotenv import load_dotenv
 STEP_NAME = "executor"
 
 TOOLS_DIR = Path(__file__).resolve().parent
+
+# Auto-remediação via coder está desabilitada: ferramentas geradas têm baixa
+# robustez e requerem revisão manual antes de serem aprovadas para uso.
+AUTO_REMEDIATE_ENABLED = False
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +764,7 @@ def execute_meta_plan(
         label = step_def.get("title") or tool_name
         progress_msg = f"[step {step_idx}] {label[:60]}"
         step_started_at = time.time()
+        _dt_started = datetime.now().isoformat()
         log(f"{'='*60}")
         log(f"STEP {step_idx}: {label}")
         log(f"  tool     : {tool_name}")
@@ -770,9 +776,10 @@ def execute_meta_plan(
         if tool_name in _INTERNAL_ONLY_TOOLS:
             log(f"  tool interna detectada no plano ({tool_name}) — marcando como skipped")
             _elapsed = round(time.time() - step_started_at, 2)
+            _dt_ended = datetime.now().isoformat()
             update_plan_state(plan_id, persona, "running",
                               step_index=step_idx, step_status="skipped",
-                              step_fields={"elapsed_seconds": _elapsed})
+                              step_fields={"elapsed_seconds": _elapsed, "started_at": _dt_started, "ended_at": _dt_ended})
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "skipped"})
             i += 1
             continue
@@ -785,9 +792,10 @@ def execute_meta_plan(
                 context["notes"].append(text)
             log(f"  context_note: {text[:80]}")
             _elapsed = round(time.time() - step_started_at, 2)
+            _dt_ended = datetime.now().isoformat()
             update_plan_state(plan_id, persona, "running",
                               step_index=step_idx, step_status="done",
-                              step_fields={"elapsed_seconds": _elapsed})
+                              step_fields={"elapsed_seconds": _elapsed, "started_at": _dt_started, "ended_at": _dt_ended})
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "done"})
             steps_completed += 1
             executed_count += 1
@@ -798,9 +806,10 @@ def execute_meta_plan(
         if tool_name == "interpreter" and context.get("use_interpreter") is False:
             log(f"  interpreter pulado: content_classifier recomendou não usar (tipo={context.get('content_type')})")
             _elapsed = round(time.time() - step_started_at, 2)
+            _dt_ended = datetime.now().isoformat()
             update_plan_state(plan_id, persona, "running",
                               step_index=step_idx, step_status="skipped",
-                              step_fields={"elapsed_seconds": _elapsed})
+                              step_fields={"elapsed_seconds": _elapsed, "started_at": _dt_started, "ended_at": _dt_ended})
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "skipped"})
             i += 1
             continue
@@ -823,7 +832,8 @@ def execute_meta_plan(
             # e reexecutar o step com orçamento de tentativas controlado.
             step_attempts = auto_remediation_per_step.get(step_idx, 0)
             can_auto_remediate = (
-                not dry_run
+                AUTO_REMEDIATE_ENABLED
+                and not dry_run
                 and tool_name not in {"coder", "sandbox_manager", "plan_store", "meta_planner", "intent_parser"}
                 and auto_remediation_total < AUTO_REMEDIATE_MAX_TOTAL
                 and step_attempts < AUTO_REMEDIATE_MAX_PER_STEP
@@ -939,6 +949,13 @@ def execute_meta_plan(
         _preview = (result.get("text") or result.get("summary") or "")[:500]
         _telemetry = _extract_step_telemetry(tool_name, result, cfg)
         _elapsed = round(time.time() - step_started_at, 2)
+        _dt_ended = datetime.now().isoformat()
+        _code_preview = ""
+        if tool_name == "coder" and result.get("file"):
+            try:
+                _code_preview = Path(result["file"]).read_text(encoding="utf-8")[:1200]
+            except Exception:
+                pass
         log(f"  result   : status={step_status} {'error='+result.get('error','')[:120] if step_status=='error' else 'ok'}")
         steps_run.append({
             "step": step_idx,
@@ -946,7 +963,10 @@ def execute_meta_plan(
             "title": label,
             "status": step_status,
             "elapsed_seconds": _elapsed,
+            "started_at": _dt_started,
+            "ended_at": _dt_ended,
             "preview": _preview,
+            "code_preview": _code_preview,
             "tools_used": _telemetry["tools_used"],
             "model": _telemetry["model"],
             "engine": _telemetry["engine"],
@@ -955,7 +975,7 @@ def execute_meta_plan(
         update_plan_state(
             plan_id, persona, "running",
             step_index=step_idx, step_status=step_status,
-            step_fields={"elapsed_seconds": _elapsed},
+            step_fields={"elapsed_seconds": _elapsed, "started_at": _dt_started, "ended_at": _dt_ended},
             execution_entry={
                 "event": f"step_{tool_name}",
                 "status": step_status,
