@@ -87,6 +87,8 @@ _DEFAULTS: dict = {
     "post_pipeline_suggestions": [],
     "_quick_input": "",
     "standby_uploads": [],        # arquivos enviados enquanto plano em standby
+    # ---- Histórico de chat por plano ----
+    "plan_chat_histories": {},      # {plan_id: [msg, ...]} — salvo ao trocar de plano
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
     "debate_personas": [],          # personas selecionadas para debate
@@ -313,20 +315,53 @@ def _publish_execution_trace_in_chat(exec_result: dict) -> None:
             "collapsible_label": "Expandir rastro técnico",
         },
     )
-    # Card de código: exibe código gerado pelo coder (se algum step usou coder)
+    # Cards individuais por step: detalhe de execução e raciocínio
+    _skip_tools = {"context_note"}  # steps internos sem card
     for _step in steps_run:
-        if _step.get("tool") == "coder" and _step.get("code_preview"):
-            _cname = _step.get("title") or "tool gerada"
-            _cpreview = _step["code_preview"]
-            chat_add(
-                "assistant",
-                f"💻 **Código gerado pelo Coder** — `{_cname}`\n\n"
-                f"Arquivo salvo em sandbox. Requer aprovação manual antes de ser executado.",
-                meta={
-                    "collapsible_markdown": f"```python\n{_cpreview}\n```",
-                    "collapsible_label": "Ver código gerado",
-                },
-            )
+        _tool = _step.get("tool", "")
+        if _tool in _skip_tools:
+            continue
+        _st_status = _step.get("status", "")
+        _st_icon = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_st_status, "⚙️")
+        _st_title = _step.get("title") or _tool or "?"
+        _elapsed = _step.get("elapsed_seconds")
+        _started = (_step.get("started_at") or "")[:19].replace("T", " ")
+        _ended = (_step.get("ended_at") or "")[:19].replace("T", " ")
+        _preview = (_step.get("preview") or "").strip()
+        _code = _step.get("code_preview", "")
+        _model = (_step.get("model") or "").strip()
+        _engine = (_step.get("engine") or "").strip()
+        _used = _step.get("tools_used") or []
+
+        # Monta corpo do card
+        _card_lines = [f"**Tool:** `{_tool}`"]
+        if _elapsed is not None:
+            _card_lines.append(f"**Tempo:** {float(_elapsed):.1f}s")
+        if _started:
+            _card_lines.append(f"**Início:** {_started}")
+        if _ended:
+            _card_lines.append(f"**Fim:** {_ended}")
+        if _engine:
+            _card_lines.append(f"**Engine:** {_engine}")
+        if _model:
+            _card_lines.append(f"**Modelo:** {_model}")
+        if len(_used) > 1:
+            _card_lines.append(f"**Chain:** {' → '.join(_used)}")
+        if _preview:
+            _card_lines.append("\n---\n**Saída / Raciocínio:**\n" + _preview[:600])
+        if _code:
+            _card_lines.append(f"\n---\n**Código gerado:**\n```python\n{_code[:1200]}\n```")
+
+        _card_md = "\n".join(_card_lines)
+        _label_suffix = f" · {float(_elapsed):.1f}s" if _elapsed is not None else ""
+        chat_add(
+            "assistant",
+            f"{_st_icon} **{_st_title}**{_label_suffix}",
+            meta={
+                "collapsible_markdown": _card_md,
+                "collapsible_label": f"Ver detalhes — {_tool}",
+            },
+        )
 
 
 def _open_plan_in_chat(plan_id: str, plan: dict) -> None:
@@ -376,7 +411,7 @@ def _pause_plan_from_exec_card(plan_id: str, persona: str) -> None:
         chat_add("assistant", f"❌ Não foi possível pausar o plano `{plan_id}`: {exc}")
 
 
-def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
+def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=None) -> None:
     """Retoma execução de um plano diretamente pelo card de execução."""
     if not plan_id:
         chat_add("assistant", "❌ Não foi possível retomar: plan_id inválido.")
@@ -392,25 +427,28 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
 
         chat_add("assistant", f"▶️ Retomando execução do plano `{plan_id}`...")
 
-        class _SilentPlaceholder:
-            def caption(self, *_args, **_kwargs):
-                return None
-            def markdown(self, *_args, **_kwargs):
-                return None
-            def empty(self):
-                return None
-
-        _silent = _SilentPlaceholder()
-        _exec_result = run_tool_streaming(
-            _silent,
-            str(TOOLS_DIR / "executor.py"),
-            "--plan-id", plan_id,
-            "--persona", persona,
-            timeout=_timeout,
-            enable_half_timeout_prompt=True,
-            step_log_placeholder=_silent,
-            reset_timeout_on_step=True,
-        )
+        _ctx = status_container if status_container is not None else st
+        with _ctx.status(f"⚙️ Executando plano `{plan_id}`...", expanded=True) as _exec_st:
+            _exec_progress_ph = st.empty()
+            _exec_live_steps_ph = st.empty()
+            _exec_result = run_tool_streaming(
+                _exec_progress_ph,
+                str(TOOLS_DIR / "executor.py"),
+                "--plan-id", plan_id,
+                "--persona", persona,
+                timeout=_timeout,
+                enable_half_timeout_prompt=True,
+                step_log_placeholder=_exec_live_steps_ph,
+                reset_timeout_on_step=True,
+            )
+            _exec_steps_run = _exec_result.get("steps_run", []) or []
+            for _es in _exec_steps_run:
+                _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_es.get("status", ""), "⚙️")
+                _elapsed_s = f" · {float(_es['elapsed_seconds']):.1f}s" if _es.get("elapsed_seconds") is not None else ""
+                st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}{_elapsed_s}")
+                if _es.get("preview"):
+                    st.caption(_es["preview"][:200])
+            _exec_live_steps_ph.empty()
 
         st.session_state["last_tools_trace"] = _exec_result.get("steps_run", []) or []
         st.session_state["last_tools_trace_plan_id"] = plan_id
@@ -1068,6 +1106,12 @@ def chat_add(role: str, text: str, sources: list[dict] | None = None, meta: dict
     if meta:
         msg.update(meta)
     st.session_state.chat_history.append(msg)
+    # Espelha no histórico do plano ativo para restaurar ao voltar ao plano
+    _active_pid = st.session_state.get("active_plan_id")
+    if _active_pid:
+        _hists = st.session_state.setdefault("plan_chat_histories", {})
+        _hists.setdefault(_active_pid, [])
+        _hists[_active_pid].append(msg)
 
 
 def _do_ingest(pending: dict) -> None:
@@ -1763,8 +1807,20 @@ with col_exec:
             key="exec_plan_selector",
         )
     if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
-        st.session_state.active_plan_id = _plan_ids[_sel_idx]
-        st.session_state.chat_history = []  # limpa chat ao trocar de plano
+        # Salva histórico atual no plano antigo antes de trocar
+        _old_pid = st.session_state.get("active_plan_id")
+        if _old_pid:
+            st.session_state.setdefault("plan_chat_histories", {})
+            st.session_state["plan_chat_histories"][_old_pid] = list(st.session_state.chat_history)
+        # Carrega histórico do novo plano (vazio se nunca teve)
+        _new_pid = _plan_ids[_sel_idx]
+        st.session_state.active_plan_id = _new_pid
+        if _new_pid:
+            st.session_state.chat_history = list(
+                st.session_state.get("plan_chat_histories", {}).get(_new_pid, [])
+            )
+        else:
+            st.session_state.chat_history = []
         st.rerun()
 
     _active_plan_id = st.session_state.get("active_plan_id")
@@ -2022,7 +2078,12 @@ if st.session_state.get("_pending_lobotomize"):
 
 if st.session_state.get("_resume_plan_request"):
     _rq = st.session_state.pop("_resume_plan_request")
-    _resume_plan_from_exec_card(_rq.get("plan_id", ""), _rq.get("persona", st.session_state.active_persona))
+    with col_chat:
+        _resume_plan_from_exec_card(
+            _rq.get("plan_id", ""),
+            _rq.get("persona", st.session_state.active_persona),
+            status_container=col_chat,
+        )
     st.rerun()
 
 # ---------------------------------------------------------------------------
