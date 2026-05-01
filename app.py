@@ -334,6 +334,16 @@ def _open_plan_in_chat(plan_id: str, plan: dict) -> None:
     chat_add("assistant", "\n".join(lines))
 
 
+def _format_step_timer(step: dict[str, Any]) -> str:
+    val = step.get("elapsed_seconds")
+    if val is None:
+        return ""
+    try:
+        return f" · {float(val):.1f}s"
+    except Exception:
+        return ""
+
+
 def _pause_plan_from_exec_card(plan_id: str, persona: str) -> None:
     """Pausa explicitamente o plano ativo pelo card de execução."""
     try:
@@ -354,6 +364,9 @@ def _pause_plan_from_exec_card(plan_id: str, persona: str) -> None:
 
 def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
     """Retoma execução de um plano diretamente pelo card de execução."""
+    if not plan_id:
+        chat_add("assistant", "❌ Não foi possível retomar: plan_id inválido.")
+        return
     _room = st.session_state.get("active_room", "sala_de_aula")
     _timeout = 3600 if _room == "sala_de_debates" else 600
 
@@ -363,26 +376,27 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str) -> None:
         if _plan_before:
             _open_plan_in_chat(plan_id, _plan_before)
 
-        with st.status(f"⚙️ Retomando plano `{plan_id}`...", expanded=True):
-            _exec_progress_ph = st.empty()
-            _exec_live_steps_ph = st.empty()
-            _exec_result = run_tool_streaming(
-                _exec_progress_ph,
-                str(TOOLS_DIR / "executor.py"),
-                "--plan-id", plan_id,
-                "--persona", persona,
-                timeout=_timeout,
-                enable_half_timeout_prompt=True,
-                step_log_placeholder=_exec_live_steps_ph,
-                reset_timeout_on_step=True,
-            )
-            _exec_progress_ph.empty()
-            _exec_live_steps_ph.empty()
+        chat_add("assistant", f"▶️ Retomando execução do plano `{plan_id}`...")
 
-            _exec_steps_run = _exec_result.get("steps_run", [])
-            for _es in _exec_steps_run:
-                _si = {"done": "✅", "error": "❌", "skipped": "⏭️"}.get(_es.get("status", ""), "⚙️")
-                st.write(f"{_si} {_es.get('title') or _es.get('tool', '?')}")
+        class _SilentPlaceholder:
+            def caption(self, *_args, **_kwargs):
+                return None
+            def markdown(self, *_args, **_kwargs):
+                return None
+            def empty(self):
+                return None
+
+        _silent = _SilentPlaceholder()
+        _exec_result = run_tool_streaming(
+            _silent,
+            str(TOOLS_DIR / "executor.py"),
+            "--plan-id", plan_id,
+            "--persona", persona,
+            timeout=_timeout,
+            enable_half_timeout_prompt=True,
+            step_log_placeholder=_silent,
+            reset_timeout_on_step=True,
+        )
 
         st.session_state["last_tools_trace"] = _exec_result.get("steps_run", []) or []
         st.session_state["last_tools_trace_plan_id"] = plan_id
@@ -1766,7 +1780,10 @@ with col_exec:
                 disabled=(not _has_pending_steps) or _state in {"done", "cancelled"} or st.session_state.get("pipeline_running", False),
                 help="Executa novamente o plano a partir dos steps pendentes",
             ):
-                _resume_plan_from_exec_card(_active_plan_id, _plan_persona)
+                st.session_state["_resume_plan_request"] = {
+                    "plan_id": _active_plan_id,
+                    "persona": _plan_persona,
+                }
                 st.rerun()
 
         _steps = _plan.get("steps", [])
@@ -1779,7 +1796,8 @@ with col_exec:
                     "running": "⚙️",
                     "skipped": "⏭️",
                 }.get(_s.get("status", "pending"), "⏳")
-                st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
+                _timer = _format_step_timer(_s)
+                st.markdown(f"{_si} {_s.get('title') or _s.get('tool', '?')}{_timer}")
             _debate_file = _plan.get("debate_file", "")
             if _debate_file:
                 st.caption(f"📝 {_debate_file}")
@@ -1810,7 +1828,8 @@ with col_exec:
             for _s in _exec_steps:
                 _si = {"pending": "⏳", "done": "✅", "error": "❌", "running": "⚙️"}.get(
                     _s.get("status", "pending"), "⏳")
-                st.caption(f"{_si} {_s.get('title') or _s.get('tool', '?')}")
+                _timer = _format_step_timer(_s)
+                st.markdown(f"{_si} {_s.get('title') or _s.get('tool', '?')}{_timer}")
         else:
             st.caption("Nenhum plano ativo.")
 
@@ -1946,6 +1965,11 @@ if st.session_state.get("_pending_ingest"):
 if st.session_state.get("_pending_lobotomize"):
     _lobo_action = st.session_state.pop("_pending_lobotomize")
     _do_lobotomize(_lobo_action)
+    st.rerun()
+
+if st.session_state.get("_resume_plan_request"):
+    _rq = st.session_state.pop("_resume_plan_request")
+    _resume_plan_from_exec_card(_rq.get("plan_id", ""), _rq.get("persona", st.session_state.active_persona))
     st.rerun()
 
 # ---------------------------------------------------------------------------

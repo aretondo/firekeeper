@@ -38,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -757,6 +758,7 @@ def execute_meta_plan(
 
         label = step_def.get("title") or tool_name
         progress_msg = f"[step {step_idx}] {label[:60]}"
+        step_started_at = time.time()
         log(f"{'='*60}")
         log(f"STEP {step_idx}: {label}")
         log(f"  tool     : {tool_name}")
@@ -767,8 +769,10 @@ def execute_meta_plan(
         # Ferramentas internas de planejamento não devem ser executadas como step
         if tool_name in _INTERNAL_ONLY_TOOLS:
             log(f"  tool interna detectada no plano ({tool_name}) — marcando como skipped")
+            _elapsed = round(time.time() - step_started_at, 2)
             update_plan_state(plan_id, persona, "running",
-                              step_index=step_idx, step_status="skipped")
+                              step_index=step_idx, step_status="skipped",
+                              step_fields={"elapsed_seconds": _elapsed})
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "skipped"})
             i += 1
             continue
@@ -780,8 +784,10 @@ def execute_meta_plan(
                 context.setdefault("notes", [])
                 context["notes"].append(text)
             log(f"  context_note: {text[:80]}")
+            _elapsed = round(time.time() - step_started_at, 2)
             update_plan_state(plan_id, persona, "running",
-                              step_index=step_idx, step_status="done")
+                              step_index=step_idx, step_status="done",
+                              step_fields={"elapsed_seconds": _elapsed})
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "done"})
             steps_completed += 1
             executed_count += 1
@@ -791,8 +797,10 @@ def execute_meta_plan(
         # Lógica de pular interpreter se o content_classifier decidiu que não é necessário
         if tool_name == "interpreter" and context.get("use_interpreter") is False:
             log(f"  interpreter pulado: content_classifier recomendou não usar (tipo={context.get('content_type')})")
+            _elapsed = round(time.time() - step_started_at, 2)
             update_plan_state(plan_id, persona, "running",
-                              step_index=step_idx, step_status="skipped")
+                              step_index=step_idx, step_status="skipped",
+                              step_fields={"elapsed_seconds": _elapsed})
             steps_run.append({"step": step_idx, "tool": tool_name, "title": label, "status": "skipped"})
             i += 1
             continue
@@ -930,12 +938,14 @@ def execute_meta_plan(
 
         _preview = (result.get("text") or result.get("summary") or "")[:500]
         _telemetry = _extract_step_telemetry(tool_name, result, cfg)
+        _elapsed = round(time.time() - step_started_at, 2)
         log(f"  result   : status={step_status} {'error='+result.get('error','')[:120] if step_status=='error' else 'ok'}")
         steps_run.append({
             "step": step_idx,
             "tool": tool_name,
             "title": label,
             "status": step_status,
+            "elapsed_seconds": _elapsed,
             "preview": _preview,
             "tools_used": _telemetry["tools_used"],
             "model": _telemetry["model"],
@@ -945,6 +955,7 @@ def execute_meta_plan(
         update_plan_state(
             plan_id, persona, "running",
             step_index=step_idx, step_status=step_status,
+            step_fields={"elapsed_seconds": _elapsed},
             execution_entry={
                 "event": f"step_{tool_name}",
                 "status": step_status,
@@ -978,6 +989,7 @@ def execute_meta_plan(
                         "running",
                         step_index=_next_step_idx,
                         step_status="skipped",
+                        step_fields={"elapsed_seconds": 0.0},
                         execution_entry={
                             "event": f"step_{_next.get('tool','unknown')}",
                             "status": "skipped",

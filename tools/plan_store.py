@@ -160,6 +160,7 @@ def update_plan_state(
     pending_reason: str = "",
     step_index: int | None = None,
     step_status: str = "",
+    step_fields: dict[str, Any] | None = None,
     execution_entry: dict[str, Any] | None = None,
     sources_received: list[Any] | None = None,
 ) -> dict[str, Any]:
@@ -173,10 +174,14 @@ def update_plan_state(
         plan["pending_reason"] = pending_reason
     if sources_received is not None:
         plan["sources_received"] = sources_received
-    if step_index is not None and step_status:
+    if step_index is not None and (step_status or step_fields):
         steps = plan.get("steps", [])
         if 0 <= step_index < len(steps):
-            steps[step_index]["status"] = step_status
+            if step_status:
+                steps[step_index]["status"] = step_status
+            if step_fields:
+                for k, v in step_fields.items():
+                    steps[step_index][k] = v
             plan["steps"] = steps
     if execution_entry:
         hist = plan.get("execution_history", [])
