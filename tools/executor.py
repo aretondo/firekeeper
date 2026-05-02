@@ -1126,6 +1126,9 @@ def execute_meta_plan(
             except Exception:
                 pass
         log(f"  result   : status={step_status} {'error='+result.get('error','')[:120] if step_status=='error' else 'ok'}")
+        _preview_line = (_preview or "").replace("\n", " ").strip()
+        if _preview_line:
+            log(f"  preview  : {_preview_line[:260]}")
         steps_run.append({
             "step": step_idx,
             "tool": tool_name,

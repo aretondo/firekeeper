@@ -508,6 +508,21 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
 
     st.session_state.pipeline_running = True
     try:
+        _step_flush_cache: set[tuple[Any, str]] = set()
+
+        def _on_step_finished(_step: dict[str, Any]) -> None:
+            if _room == "atelie":
+                _k = (_step.get("step"), _step.get("status", ""))
+                if _k in _step_flush_cache:
+                    return
+                _step_flush_cache.add(_k)
+                _append_atelier_step_block(
+                    plan_id,
+                    persona,
+                    _step,
+                    goal=(_plan_before or {}).get("goal", ""),
+                )
+
         _plan_before = st.session_state.get("open_plans", {}).get(plan_id, {})
         if _plan_before:
             _open_plan_in_chat(plan_id, _plan_before)
@@ -527,6 +542,7 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
                 enable_half_timeout_prompt=True,
                 step_log_placeholder=_exec_live_steps_ph,
                 reset_timeout_on_step=True,
+                on_step_finished=_on_step_finished,
             )
             _exec_steps_run = _exec_result.get("steps_run", []) or []
             for _es in _exec_steps_run:
@@ -561,13 +577,6 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
             _n_steps = _exec_result.get("steps_completed", 0)
             _n_chunks = _exec_result.get("chunks_inserted", 0)
             _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
-            if _room == "atelie":
-                _append_atelier_step_blocks(
-                    plan_id,
-                    persona,
-                    _exec_result.get("steps_run", []) or [],
-                    goal=_updated.get("goal", ""),
-                )
             chat_add("assistant", f"✅ **Plano concluído!** {_n_steps} step(s) processados{_chunks_msg}.")
             _publish_execution_trace_in_chat(_exec_result)
             return
@@ -624,6 +633,7 @@ def run_tool_streaming(
     enable_half_timeout_prompt: bool = False,
     step_log_placeholder=None,
     reset_timeout_on_step: bool = False,
+    on_step_finished=None,
 ) -> dict:
     import re as _re
     import time
@@ -690,6 +700,7 @@ def run_tool_streaming(
         step_log_placeholder.markdown("\n".join(lines))
 
     step_re = _re.compile(r"STEP\s+(\d+):\s+(.*)")
+    step_preview_re = _re.compile(r"preview\s*:\s*(.*)$")
 
     while proc.poll() is None:
         now = time.time()
@@ -728,11 +739,12 @@ def run_tool_streaming(
             clean = last_line.strip()
             m_step = step_re.search(clean)
             if m_step:
+                _step_idx = int(m_step.group(1))
                 _step_title = m_step.group(2).strip()
                 if active_step_pos is not None and 0 <= active_step_pos < len(live_steps):
                     if live_steps[active_step_pos].get("status") == "running":
                         live_steps[active_step_pos]["status"] = "done"
-                live_steps.append({"title": _step_title, "status": "running"})
+                live_steps.append({"step": _step_idx, "title": _step_title, "status": "running", "preview": ""})
                 active_step_pos = len(live_steps) - 1
                 _render_live_steps()
 
@@ -762,11 +774,27 @@ def run_tool_streaming(
                 live_steps[active_step_pos]["title"] = f"{_base_title} · {_phase_label}"
                 _render_live_steps()
 
+            _m_prev = step_preview_re.search(clean)
+            if _m_prev and active_step_pos is not None and 0 <= active_step_pos < len(live_steps):
+                _preview_txt = (_m_prev.group(1) or "").strip()
+                if _preview_txt:
+                    live_steps[active_step_pos]["preview"] = _preview_txt
+
             if "result   : status=done" in clean and active_step_pos is not None:
                 live_steps[active_step_pos]["status"] = "done"
+                if on_step_finished:
+                    try:
+                        on_step_finished(dict(live_steps[active_step_pos]))
+                    except Exception:
+                        pass
                 _render_live_steps()
             elif "result   : status=error" in clean and active_step_pos is not None:
                 live_steps[active_step_pos]["status"] = "error"
+                if on_step_finished:
+                    try:
+                        on_step_finished(dict(live_steps[active_step_pos]))
+                    except Exception:
+                        pass
                 _render_live_steps()
 
             if "%" in clean and "|" in clean:
@@ -1335,6 +1363,28 @@ def _append_atelier_step_blocks(plan_id: str, persona: str, steps_run: list[dict
         return
     with p.open("a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def _append_atelier_step_block(plan_id: str, persona: str, step: dict[str, Any], goal: str = "") -> None:
+    if not plan_id or not persona or not step:
+        return
+    tool = str(step.get("tool", "")).strip()
+    if not tool or tool == "context_note":
+        return
+    preview = (step.get("preview") or "").strip()
+    title = (step.get("title") or tool or "step").strip()
+    status = (step.get("status") or "?").strip()
+
+    p = _ensure_atelier_plan_md(plan_id, persona, goal=goal)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with p.open("a", encoding="utf-8") as f:
+        f.write(f"\n### {title} ({ts})\n")
+        f.write(f"- tool: {tool}\n")
+        f.write(f"- status: {status}\n\n")
+        if preview:
+            f.write(preview + "\n")
+        else:
+            f.write("(sem preview textual neste step)\n")
 
 
 def _create_training_plan_from_atelier_md(plan_id: str, persona: str) -> dict:
@@ -2949,6 +2999,20 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         _plan_state = _new_plan.get("state", "")
         if _active_room == "atelie" and _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
             _atelier_exec_persona = _new_plan.get("persona") or _plan_persona
+            _atelier_flushed_steps: set[tuple[Any, str]] = set()
+
+            def _on_atelier_step_finished(_step: dict[str, Any]) -> None:
+                _k = (_step.get("step"), _step.get("status", ""))
+                if _k in _atelier_flushed_steps:
+                    return
+                _atelier_flushed_steps.add(_k)
+                _append_atelier_step_block(
+                    _new_plan_id,
+                    _atelier_exec_persona,
+                    _step,
+                    goal=_new_plan.get("goal", ""),
+                )
+
             with st.status(f"🎨 Gerando conteúdo do Atelier `{_new_plan_id}`...", expanded=True):
                 _exec_progress_ph = st.empty()
                 _exec_live_steps_ph = st.empty()
@@ -2961,16 +3025,10 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     enable_half_timeout_prompt=True,
                     step_log_placeholder=_exec_live_steps_ph,
                     reset_timeout_on_step=True,
+                    on_step_finished=_on_atelier_step_finished,
                 )
                 _exec_live_steps_ph.empty()
             _reload_plan_from_store(_new_plan_id, _atelier_exec_persona)
-            _atelier_steps_run = _atelier_exec_res.get("steps_run", []) or []
-            _append_atelier_step_blocks(
-                _new_plan_id,
-                _atelier_exec_persona,
-                _atelier_steps_run,
-                goal=_new_plan.get("goal", ""),
-            )
             _atelier_ans = (_atelier_exec_res.get("answer") or "").strip()
             if is_error(_atelier_exec_res):
                 chat_add("assistant", f"❌ Erro ao gerar conteúdo: {_atelier_exec_res['error']}")
