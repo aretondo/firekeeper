@@ -586,12 +586,29 @@ def _build_atelier_default_steps(goal: str, persona: str) -> list[dict[str, Any]
     ]
 
 
-def _build_atelier_refinement_steps(goal: str, persona: str, draft_text: str = "") -> list[dict[str, Any]]:
+def _build_atelier_refinement_steps(goal: str, persona: str, draft_text: str = "", edit_mode: str = "hybrid") -> list[dict[str, Any]]:
     _draft = (draft_text or "").strip()
     if len(_draft) > 8000:
         _draft = _draft[:8000] + "\n\n...[rascunho truncado para planejamento]"
     if not _draft:
         _draft = "(rascunho atual indisponível)"
+    _mode = (edit_mode or "hybrid").strip().lower()
+    if _mode not in {"patch", "rewrite", "hybrid"}:
+        _mode = "hybrid"
+
+    _mode_instruction = {
+        "patch": (
+            "Modo PATCH: preserve ao máximo a estrutura e o texto existentes. "
+            "Aplique apenas mudanças locais necessárias para cumprir as diretrizes."
+        ),
+        "rewrite": (
+            "Modo REWRITE: reescreva integralmente o texto em nova versão, mantendo apenas ideias essenciais."
+        ),
+        "hybrid": (
+            "Modo HYBRID: decida inteligentemente entre patch e rewrite. "
+            "Use patch para ajustes localizados; use rewrite quando houver mudança ampla de tom, público ou estrutura."
+        ),
+    }[_mode]
     return [
         {
             "step": 0,
@@ -614,6 +631,7 @@ def _build_atelier_refinement_steps(goal: str, persona: str, draft_text: str = "
                     "Você está no Atelier em modo de refinamento contínuo. "
                     "Reescreva o rascunho completo em markdown incorporando as novas diretrizes do usuário. "
                     "Entregue a nova versão inteira (não só trecho). Preserve o que já está bom e ajuste apenas o necessário. "
+                    + "\n" + _mode_instruction + "\n"
                     "\n\nRascunho atual:\n"
                     + _draft
                     + "\n\nDiretrizes novas do usuário:\n"
@@ -789,7 +807,7 @@ def _build_atelier_lesson_plan_steps(goal: str, persona: str) -> list[dict[str, 
     ]
 
 
-def _build_steps_for_named_pipeline(pipeline_name: str, goal: str, persona: str) -> list[dict[str, Any]]:
+def _build_steps_for_named_pipeline(pipeline_name: str, goal: str, persona: str, edit_mode: str = "hybrid") -> list[dict[str, Any]]:
     """Build non-ingest steps from a known pipeline name."""
     if pipeline_name == "atelier_talk_from_memory":
         return _build_atelier_talk_steps(goal, persona)
@@ -798,7 +816,7 @@ def _build_steps_for_named_pipeline(pipeline_name: str, goal: str, persona: str)
     if pipeline_name == "atelier_memory_overview":
         return _build_atelier_memory_overview_steps(goal, persona)
     if pipeline_name == "atelier_content_refinement":
-        return _build_atelier_refinement_steps(goal, persona)
+        return _build_atelier_refinement_steps(goal, persona, edit_mode=edit_mode)
     if pipeline_name == "atelier_content_generation":
         return _build_atelier_default_steps(goal, persona)
     return []
@@ -1078,7 +1096,8 @@ def initial_plan(
     # usa o rascunho ativo como contexto de edição.
     elif room == "atelie" and _is_atelier_refinement_goal(goal) and str(context.get("atelier_draft_excerpt", "")).strip():
         _draft = str(context.get("atelier_draft_excerpt", ""))
-        default_steps = _build_atelier_refinement_steps(goal, persona, draft_text=_draft)
+        _edit_mode = str(context.get("atelier_edit_mode", "hybrid"))
+        default_steps = _build_atelier_refinement_steps(goal, persona, draft_text=_draft, edit_mode=_edit_mode)
         default_pipeline_name = "atelier_content_refinement"
         context = dict(context)
         context["default_pipeline"] = default_steps
@@ -1086,6 +1105,7 @@ def initial_plan(
         context["default_pipeline_reason"] = (
             "Pedido de refinamento no Ateliê com rascunho ativo; usar pipe-base de edição contínua."
         )
+        context["atelier_edit_mode"] = _edit_mode
         context_block = json.dumps(context, ensure_ascii=False, indent=2)
         log("pipe-base de refinamento contínuo no ateliê aplicada")
 
@@ -1272,6 +1292,7 @@ def initial_plan(
     metadata: dict[str, Any] = {
         "room": room,
         "default_pipeline_name": default_pipeline_name,
+        "atelier_edit_mode": str(context.get("atelier_edit_mode", "")) if room == "atelie" else "",
         "confidence": confidence_level,
         "confidence_reason": confidence_reason,
         "suggested_pipeline": suggested_pipeline,
@@ -1486,7 +1507,12 @@ def resume_plan(
         if metadata.get("room") == "atelie" and context_note:
             _goal_for_steps = (_base_goal + "\n\nDiretrizes adicionais do usuário: " + context_note).strip()
 
-        selected_steps = _build_steps_for_named_pipeline(selected, _goal_for_steps, persona)
+        selected_steps = _build_steps_for_named_pipeline(
+            selected,
+            _goal_for_steps,
+            persona,
+            edit_mode=str(metadata.get("atelier_edit_mode", "hybrid")),
+        )
         if selected_steps:
             updated = update_plan_state(plan_id, persona, "resuming", sources_received=sources)
             import yaml
@@ -1522,7 +1548,12 @@ def resume_plan(
         selected = str(metadata.get("selected_pipeline") or metadata.get("suggested_pipeline") or metadata.get("default_pipeline_name") or "atelier_content_generation")
         base_goal = str(plan.get("goal") or "")
         refined_goal = (base_goal + "\n\nDiretrizes adicionais do usuário: " + context_note).strip()
-        selected_steps = _build_steps_for_named_pipeline(selected, refined_goal, persona)
+        selected_steps = _build_steps_for_named_pipeline(
+            selected,
+            refined_goal,
+            persona,
+            edit_mode=str(metadata.get("atelier_edit_mode", "hybrid")),
+        )
         if not selected_steps and _is_atelier_talk_goal(refined_goal):
             selected_steps = _build_atelier_talk_steps(refined_goal, persona)
             selected = "atelier_talk_from_memory"

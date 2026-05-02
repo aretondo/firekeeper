@@ -92,6 +92,7 @@ _DEFAULTS: dict = {
     "plan_chat_histories": {},      # {plan_id: [msg, ...]} — salvo ao trocar de plano
     # ---- Ambiente ativo ----
     "active_room": "sala_de_aula",  # sala_de_aula | atelie | sala_de_debates
+    "atelier_edit_mode": "hybrid",   # patch | rewrite | hybrid
     "debate_personas": [],          # personas selecionadas para debate
     "debate_topology": "all_to_all",
     "debate_rounds": 3,
@@ -1856,6 +1857,25 @@ with st.sidebar:
         st.rerun()
     st.caption(_ROOMS_UI[_sel_room]["description"])
 
+    if _sel_room == "atelie":
+        _edit_mode_opts = ["hybrid", "patch", "rewrite"]
+        _edit_mode_labels = {
+            "hybrid": "Hybrid (padrão inteligente)",
+            "patch": "Patch (ajusta só trechos)",
+            "rewrite": "Rewrite (reescreve completo)",
+        }
+        _cur_mode = str(st.session_state.get("atelier_edit_mode", "hybrid"))
+        if _cur_mode not in _edit_mode_opts:
+            _cur_mode = "hybrid"
+        _sel_mode = st.selectbox(
+            "Modo de refinamento",
+            options=_edit_mode_opts,
+            index=_edit_mode_opts.index(_cur_mode),
+            format_func=lambda v: _edit_mode_labels.get(v, v),
+            key="atelier_edit_mode_selector",
+        )
+        st.session_state["atelier_edit_mode"] = _sel_mode
+
     # Seletor de personas para debate (apenas na Sala de Debates)
     if _sel_room == "sala_de_debates" and persona_names:
         _debate_personas = st.session_state.get("debate_personas", [])
@@ -2989,6 +3009,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
             "atelier_active_plan_goal": _active_plan_ctx.get("goal", ""),
             "atelier_active_md_path": str(_atelier_plan_md_path(_active_pid_ctx, _active_persona_ctx)) if _active_pid_ctx else "",
             "atelier_draft_excerpt": _draft_excerpt,
+            "atelier_edit_mode": str(st.session_state.get("atelier_edit_mode", "hybrid")),
         })
     with st.spinner("🧠 Planejando..."):
         _plan_result = run_tool(
