@@ -1108,7 +1108,14 @@ def execute_meta_plan(
         else:
             consecutive_errors = 0
 
-        _preview = (result.get("text") or result.get("summary") or "")[:500]
+        _preview = (
+            result.get("text")
+            or result.get("summary")
+            or result.get("answer")
+            or result.get("profile_text")
+            or result.get("reasoning")
+            or ""
+        )[:900]
         _telemetry = _extract_step_telemetry(tool_name, result, cfg)
         _elapsed = round(time.time() - step_started_at, 2)
         _dt_ended = datetime.now().isoformat()

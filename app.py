@@ -561,6 +561,13 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
             _n_steps = _exec_result.get("steps_completed", 0)
             _n_chunks = _exec_result.get("chunks_inserted", 0)
             _chunks_msg = f" · **{_n_chunks}** fragmento(s) indexado(s)" if _n_chunks else ""
+            if _room == "atelie":
+                _append_atelier_step_blocks(
+                    plan_id,
+                    persona,
+                    _exec_result.get("steps_run", []) or [],
+                    goal=_updated.get("goal", ""),
+                )
             chat_add("assistant", f"✅ **Plano concluído!** {_n_steps} step(s) processados{_chunks_msg}.")
             _publish_execution_trace_in_chat(_exec_result)
             return
@@ -1301,6 +1308,33 @@ def _append_atelier_md(plan_id: str, persona: str, role: str, text: str, goal: s
     heading = "## Usuário" if role == "user" else "## Assistente"
     with p.open("a", encoding="utf-8") as f:
         f.write(f"\n{heading} ({ts})\n\n{body}\n")
+
+
+def _append_atelier_step_blocks(plan_id: str, persona: str, steps_run: list[dict[str, Any]], goal: str = "") -> None:
+    if not plan_id or not persona or not steps_run:
+        return
+    p = _ensure_atelier_plan_md(plan_id, persona, goal=goal)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines: list[str] = [f"\n## Blocos incrementais por step ({ts})\n"]
+    for step in steps_run:
+        tool = str(step.get("tool", "")).strip()
+        if tool == "context_note":
+            continue
+        title = (step.get("title") or tool or "step").strip()
+        status = (step.get("status") or "?").strip()
+        preview = (step.get("preview") or "").strip()
+        if not preview:
+            continue
+        lines.append(f"### {title}")
+        lines.append(f"- tool: {tool}")
+        lines.append(f"- status: {status}")
+        lines.append("")
+        lines.append(preview)
+        lines.append("")
+    if len(lines) <= 1:
+        return
+    with p.open("a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def _create_training_plan_from_atelier_md(plan_id: str, persona: str) -> dict:
@@ -2915,14 +2949,28 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         _plan_state = _new_plan.get("state", "")
         if _active_room == "atelie" and _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
             _atelier_exec_persona = _new_plan.get("persona") or _plan_persona
-            with st.spinner("🎨 Gerando conteúdo..."):
-                _atelier_exec_res = run_tool(
+            with st.status(f"🎨 Gerando conteúdo do Atelier `{_new_plan_id}`...", expanded=True):
+                _exec_progress_ph = st.empty()
+                _exec_live_steps_ph = st.empty()
+                _atelier_exec_res = run_tool_streaming(
+                    _exec_progress_ph,
                     str(TOOLS_DIR / "executor.py"),
                     "--plan-id", _new_plan_id,
                     "--persona", _atelier_exec_persona,
-                    timeout=300,
+                    timeout=600,
+                    enable_half_timeout_prompt=True,
+                    step_log_placeholder=_exec_live_steps_ph,
+                    reset_timeout_on_step=True,
                 )
+                _exec_live_steps_ph.empty()
             _reload_plan_from_store(_new_plan_id, _atelier_exec_persona)
+            _atelier_steps_run = _atelier_exec_res.get("steps_run", []) or []
+            _append_atelier_step_blocks(
+                _new_plan_id,
+                _atelier_exec_persona,
+                _atelier_steps_run,
+                goal=_new_plan.get("goal", ""),
+            )
             _atelier_ans = (_atelier_exec_res.get("answer") or "").strip()
             if is_error(_atelier_exec_res):
                 chat_add("assistant", f"❌ Erro ao gerar conteúdo: {_atelier_exec_res['error']}")

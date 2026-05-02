@@ -66,7 +66,7 @@ TOOL_META = {
 }
 
 MAX_TOKENS_PLAN = 2048
-MAX_TOKENS_REFLECT = 1024
+MAX_TOKENS_REFLECT = 1536
 
 
 def log(msg: str) -> None:
@@ -132,6 +132,30 @@ def _extract_json(text: str) -> dict[str, Any] | None:
                     try: return json.loads(text[start:i+1])
                     except Exception: break
     return None
+
+
+def _shrink_for_reflect(value: Any, max_str: int = 900) -> Any:
+    """Reduz payload para o reflect sem perder sinais decisivos.
+
+    Evita estouro de contexto e respostas JSON truncadas do LLM.
+    """
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) <= max_str:
+            return s
+        return s[:max_str] + " ...[truncado]"
+    if isinstance(value, list):
+        return [_shrink_for_reflect(v, max_str=max_str) for v in value[:8]]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            _k = str(k)
+            if _k in {"answer", "text", "summary", "profile_text", "error", "status", "step", "question", "title", "tool", "reasoning", "action"}:
+                out[_k] = _shrink_for_reflect(v, max_str=max_str)
+            elif _k in {"sources", "categories", "new_steps", "steps"}:
+                out[_k] = _shrink_for_reflect(v, max_str=max_str)
+        return out if out else {str(k): _shrink_for_reflect(v, max_str=max_str) for k, v in list(value.items())[:10]}
+    return value
 
 
 def _gen_plan_id() -> str:
@@ -644,6 +668,7 @@ def _build_atelier_talk_steps(goal: str, persona: str) -> list[dict[str, Any]]:
                     f"Com base nas notas de pesquisa a seguir, monte a arquitetura de uma palestra de {minutes} minutos: "
                     "abertura, desenvolvimento em blocos, aplicações práticas, fechamento e chamada à ação. "
                     "Distribua tempo por seção e justifique os blocos com base na memória. "
+                    "Evite formato de plano de evento/logística (não incluir orçamento, equipe, data/local ou produção). "
                     "Notas: {category_research_notes}. Pedido: " + goal
                 ),
             },
@@ -663,6 +688,7 @@ def _build_atelier_talk_steps(goal: str, persona: str) -> list[dict[str, Any]]:
                     "em tom da persona, usando o roteiro e as evidências abaixo. "
                     "Requisitos: conteúdo contínuo (não lista de opções), títulos e subtítulos, "
                     "transições naturais, exemplos concretos, conclusão forte e aplicação prática final. "
+                    "Não escreva plano de produção/evento; escreva texto de fala para apresentação. "
                     "Roteiro: {talk_outline}. Evidências: {category_research_notes}. Pedido: " + goal
                 ),
             },
@@ -1230,17 +1256,29 @@ def reflect(
 
     Retorna: {action: continue|inject|ask|done, new_steps, question, reasoning}
     """
+    _step_result_compact = _shrink_for_reflect(step_result)
+    _remaining_compact = [
+        {
+            "step": s.get("step"),
+            "title": s.get("title", ""),
+            "tool": s.get("tool", ""),
+            "status": s.get("status", "pending"),
+            "depends_on": s.get("depends_on", []),
+        }
+        for s in (remaining_steps or [])[:6]
+    ]
     user_msg = (
         f"## Objetivo original\n{goal}\n\n"
-        f"## Resultado do ultimo step\n{json.dumps(step_result, ensure_ascii=False, indent=2)}\n\n"
+        f"## Resultado do ultimo step\n{json.dumps(_step_result_compact, ensure_ascii=False, indent=2)}\n\n"
         f"## Steps restantes ({len(remaining_steps)})\n"
-        f"{json.dumps(remaining_steps, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(_remaining_compact, ensure_ascii=False, indent=2)}\n\n"
         "Decida: continuar, injetar novos steps, perguntar ao usuario, ou finalizar."
     )
     if execution_context:
+        _exec_ctx_compact = _shrink_for_reflect(execution_context)
         user_msg += (
             "\n\n## Contexto de execução acumulado\n"
-            + json.dumps(execution_context, ensure_ascii=False, indent=2)
+            + json.dumps(_exec_ctx_compact, ensure_ascii=False, indent=2)
         )
     try:
         raw = _call_llm([
