@@ -529,8 +529,10 @@ def _is_atelier_lesson_plan_goal(goal: str) -> bool:
 def _is_atelier_talk_goal(goal: str) -> bool:
     g = (goal or "").lower()
     has_talk = any(k in g for k in ["palestra", "3 tópicos", "3 topicos", "tópicos", "topicos"])
-    has_memory = any(k in g for k in ["memória", "memoria", "boa nova", "na sua memória", "na memoria"])
-    return has_talk and has_memory
+    # No Atelier, a criação já é baseada na memória da persona por padrão.
+    # Exigir a palavra "memória" no prompt fazia pedidos válidos de palestra
+    # caírem na pipe genérica de 2 steps.
+    return has_talk
 
 
 def _extract_talk_minutes(goal: str, default: int = 30) -> int:
