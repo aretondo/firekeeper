@@ -1301,6 +1301,19 @@ def _atelier_plan_md_path(plan_id: str, persona: str) -> Path:
     return d / f"{plan_id}.md"
 
 
+def _latest_atelier_md_for_persona(persona: str) -> Path | None:
+    if not persona:
+        return None
+    d = DATA_DIR / "atelier" / persona
+    if not d.exists() or not d.is_dir():
+        return None
+    files = [p for p in d.glob("*.md") if p.is_file()]
+    if not files:
+        return None
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[0]
+
+
 def _load_atelier_draft_excerpt(plan_id: str, persona: str, max_chars: int = 12000) -> str:
     if not plan_id or not persona:
         return ""
@@ -2271,22 +2284,37 @@ with col_exec:
     _room_exec = st.session_state.get("active_room", "sala_de_aula")
     _pid_exec = st.session_state.get("active_plan_id")
     _plan_exec = st.session_state.get("open_plans", {}).get(_pid_exec, {}) if _pid_exec else {}
-    if _room_exec == "atelie" and _pid_exec and _plan_exec:
-        _persona_exec = _plan_exec.get("persona") or st.session_state.active_persona
-        _goal_exec = _plan_exec.get("goal", "")
-        _md_path = _ensure_atelier_plan_md(_pid_exec, _persona_exec, goal=_goal_exec)
-        _md_content = _md_path.read_text(encoding="utf-8") if _md_path.exists() else ""
+    if _room_exec == "atelie":
+        _persona_exec = (_plan_exec.get("persona") if _plan_exec else "") or st.session_state.active_persona
+        _goal_exec = _plan_exec.get("goal", "") if _plan_exec else ""
+
+        _md_path: Path | None = None
+        if _pid_exec and _plan_exec:
+            _md_path = _ensure_atelier_plan_md(_pid_exec, _persona_exec, goal=_goal_exec)
+        else:
+            _md_path = _latest_atelier_md_for_persona(_persona_exec)
+
+        _md_content = _md_path.read_text(encoding="utf-8") if (_md_path and _md_path.exists()) else ""
 
         st.divider()
         st.caption("📝 Preview Markdown (Atelier)")
+        if _md_path:
+            st.caption(f"Arquivo: {_md_path.name}")
         if _md_content.strip():
             st.markdown(_md_content)
         else:
             st.caption("Rascunho vazio por enquanto.")
 
+        _can_train = bool(_pid_exec and _plan_exec)
         _md_btn_train, _md_btn_down = st.columns(2)
         with _md_btn_train:
-            if st.button("Criar Plano de Treino", key=f"atelier_train_{_pid_exec}", use_container_width=True):
+            if st.button(
+                "Criar Plano de Treino",
+                key=f"atelier_train_{_pid_exec or 'none'}",
+                use_container_width=True,
+                disabled=not _can_train,
+                help="Disponível quando houver plano ativo do Atelier.",
+            ):
                 _train = _create_training_plan_from_atelier_md(_pid_exec, _persona_exec)
                 if is_error(_train):
                     chat_add("assistant", f"❌ Falha ao criar plano de treino: {_train.get('error', 'erro desconhecido')}")
@@ -2302,10 +2330,11 @@ with col_exec:
             st.download_button(
                 "Download",
                 data=_md_content.encode("utf-8"),
-                file_name=_md_path.name,
+                file_name=(_md_path.name if _md_path else "atelier_preview.md"),
                 mime="text/markdown",
-                key=f"atelier_md_download_{_pid_exec}",
+                key=f"atelier_md_download_{_pid_exec or 'none'}",
                 use_container_width=True,
+                disabled=not bool(_md_content.strip()),
             )
 
     st.divider()
