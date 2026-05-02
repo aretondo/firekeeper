@@ -11,6 +11,7 @@ Execução:
 """
 
 import json
+import os
 import queue
 import re
 import shutil
@@ -117,6 +118,15 @@ _ROOMS_UI = {
         "description": "Debates entre personas",
     },
 }
+
+_TIMEOUT_MULTIPLIER = max(1, int(os.getenv("LOCAL_TIMEOUT_MULTIPLIER", "10")))
+
+
+def _scaled_timeout(seconds: int) -> int:
+    try:
+        return max(1, int(seconds) * _TIMEOUT_MULTIPLIER)
+    except Exception:
+        return max(1, _TIMEOUT_MULTIPLIER)
 
 
 def _plan_room(plan: dict) -> str:
@@ -534,6 +544,24 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
         with _ctx.status(f"⚙️ Executando plano `{plan_id}`...", expanded=True) as _exec_st:
             _exec_progress_ph = st.empty()
             _exec_live_steps_ph = st.empty()
+            _exec_live_md_ph = st.empty()
+
+            _last_live_preview_ts = [0.0]
+
+            def _on_live_tick() -> None:
+                if _room != "atelie":
+                    return
+                _now = time.time()
+                if (_now - _last_live_preview_ts[0]) < 1.0:
+                    return
+                _last_live_preview_ts[0] = _now
+                _md_p = _atelier_plan_md_path(plan_id, persona)
+                if not _md_p.exists():
+                    return
+                _md_txt = _md_p.read_text(encoding="utf-8")
+                _exec_live_md_ph.markdown("**Preview ao vivo (Atelier)**")
+                _exec_live_md_ph.markdown(_md_txt[-4000:] if len(_md_txt) > 4000 else _md_txt)
+
             _exec_result = run_tool_streaming(
                 _exec_progress_ph,
                 str(TOOLS_DIR / "executor.py"),
@@ -544,6 +572,7 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
                 step_log_placeholder=_exec_live_steps_ph,
                 reset_timeout_on_step=True,
                 on_step_finished=_on_step_finished,
+                on_tick=_on_live_tick,
             )
             _exec_steps_run = _exec_result.get("steps_run", []) or []
             for _es in _exec_steps_run:
@@ -595,10 +624,11 @@ def _resume_plan_from_exec_card(plan_id: str, persona: str, status_container=Non
 def run_tool(*args: str, timeout: int = 300) -> dict:
     cmd = [sys.executable] + [str(a) for a in args]
     tool_name = Path(args[0]).stem if args else "?"
+    effective_timeout = _scaled_timeout(timeout)
     print(f"[app] → {tool_name} {' '.join(str(a) for a in args[1:])}", file=sys.stderr, flush=True)
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            cmd, capture_output=True, text=True, encoding="utf-8", timeout=effective_timeout,
             cwd=str(ROOT), env=_SUBPROCESS_ENV,
         )
         # Echo subprocess stderr to our own terminal (useful during development)
@@ -617,8 +647,8 @@ def run_tool(*args: str, timeout: int = 300) -> dict:
         print(f"[app] ← {tool_name} status={status}", file=sys.stderr, flush=True)
         return result
     except subprocess.TimeoutExpired:
-        print(f"[app] ← {tool_name} TIMEOUT ({timeout}s)", file=sys.stderr, flush=True)
-        return {"error": f"Tempo limite atingido ({timeout}s).", "step": "app"}
+        print(f"[app] ← {tool_name} TIMEOUT ({effective_timeout}s)", file=sys.stderr, flush=True)
+        return {"error": f"Tempo limite atingido ({effective_timeout}s).", "step": "app"}
     except json.JSONDecodeError as exc:
         print(f"[app] ← {tool_name} JSON ERROR: {exc}", file=sys.stderr, flush=True)
         return {"error": f"JSON inválido: {exc}", "step": "app"}
@@ -635,6 +665,7 @@ def run_tool_streaming(
     step_log_placeholder=None,
     reset_timeout_on_step: bool = False,
     on_step_finished=None,
+    on_tick=None,
 ) -> dict:
     import re as _re
     import time
@@ -682,7 +713,7 @@ def run_tool_streaming(
     threading.Thread(target=_read_stderr, daemon=True).start()
     threading.Thread(target=_read_stdout, daemon=True).start()
 
-    base_timeout = max(1, int(timeout))
+    base_timeout = _scaled_timeout(timeout)
     half_timeout = max(1, base_timeout // 2)
     current_timeout = base_timeout
     half_prompted = False
@@ -808,6 +839,12 @@ def run_tool_streaming(
                     progress_placeholder.caption(f"⏳ {clean}")
             elif clean:
                 progress_placeholder.caption(f"⏳ {clean}")
+
+        if on_tick:
+            try:
+                on_tick()
+            except Exception:
+                pass
         time.sleep(0.3)
 
     stdout_done.wait(timeout=15)
@@ -3121,6 +3158,22 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
             with st.status(f"🎨 Gerando conteúdo do Atelier `{_new_plan_id}`...", expanded=True):
                 _exec_progress_ph = st.empty()
                 _exec_live_steps_ph = st.empty()
+                _exec_live_md_ph = st.empty()
+
+                _last_live_preview_ts = [0.0]
+
+                def _on_live_tick() -> None:
+                    _now = time.time()
+                    if (_now - _last_live_preview_ts[0]) < 1.0:
+                        return
+                    _last_live_preview_ts[0] = _now
+                    _md_p = _atelier_plan_md_path(_new_plan_id, _atelier_exec_persona)
+                    if not _md_p.exists():
+                        return
+                    _md_txt = _md_p.read_text(encoding="utf-8")
+                    _exec_live_md_ph.markdown("**Preview ao vivo (Atelier)**")
+                    _exec_live_md_ph.markdown(_md_txt[-4000:] if len(_md_txt) > 4000 else _md_txt)
+
                 _atelier_exec_res = run_tool_streaming(
                     _exec_progress_ph,
                     str(TOOLS_DIR / "executor.py"),
@@ -3131,6 +3184,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                     step_log_placeholder=_exec_live_steps_ph,
                     reset_timeout_on_step=True,
                     on_step_finished=_on_atelier_step_finished,
+                    on_tick=_on_live_tick,
                 )
                 _exec_live_steps_ph.empty()
             _reload_plan_from_store(_new_plan_id, _atelier_exec_persona)

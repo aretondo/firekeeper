@@ -67,6 +67,7 @@ TOOL_META = {
 
 MAX_TOKENS_PLAN = 2048
 MAX_TOKENS_REFLECT = 1536
+LOCAL_TIMEOUT_MULTIPLIER = max(1, int(os.getenv("LOCAL_TIMEOUT_MULTIPLIER", "10")))
 
 
 def log(msg: str) -> None:
@@ -86,12 +87,13 @@ def _root() -> Path:
 def load_config() -> dict[str, Any]:
     root = _root()
     load_dotenv(root / ".env", override=True)
+    _planner_timeout = int(os.getenv("PLANNER_TIMEOUT", "120")) * LOCAL_TIMEOUT_MULTIPLIER
     return {
         "root": root,
         "ollama_base_url": os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
         "ollama_model": (os.getenv("OLLAMA_PLANNER_MODEL")
                          or os.getenv("OLLAMA_MODEL", "llama3.1:8b")),
-        "planner_timeout": int(os.getenv("PLANNER_TIMEOUT", "120")),
+        "planner_timeout": _planner_timeout,
     }
 
 
@@ -110,7 +112,7 @@ def _call_llm(messages: list[dict], cfg: dict[str, Any], max_tokens: int) -> str
         f"{base}/api/chat", data=data,
         headers={"Content-Type": "application/json"}, method="POST",
     )
-    timeout = cfg.get("planner_timeout") or int(os.getenv("PLANNER_TIMEOUT", "120"))
+    timeout = cfg.get("planner_timeout") or (int(os.getenv("PLANNER_TIMEOUT", "120")) * LOCAL_TIMEOUT_MULTIPLIER)
     socket.setdefaulttimeout(timeout)
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read().decode())["message"]["content"]

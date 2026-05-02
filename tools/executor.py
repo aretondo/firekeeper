@@ -46,6 +46,7 @@ from typing import Any, Callable
 from dotenv import load_dotenv
 
 STEP_NAME = "executor"
+LOCAL_TIMEOUT_MULTIPLIER = max(1, int(os.getenv("LOCAL_TIMEOUT_MULTIPLIER", "10")))
 
 TOOLS_DIR = Path(__file__).resolve().parent
 
@@ -61,18 +62,22 @@ AUTO_REMEDIATE_ENABLED = False
 def load_config() -> dict[str, Any]:
     root = Path(__file__).resolve().parent.parent
     load_dotenv(root / ".env", override=True)
+    _timeouts = {
+        "transcriber": int(os.getenv("TRANSCRIBER_TIMEOUT", "600")),
+        "formatter": int(os.getenv("FORMATTER_TIMEOUT", "120")),
+        "interpreter": int(os.getenv("INTERPRETER_TIMEOUT", "600")),
+        "ingestor": int(os.getenv("INGESTOR_TIMEOUT", "240")),
+        "debate_builder": int(os.getenv("DEBATE_BUILDER_TIMEOUT", "900")),
+        "downloader": int(os.getenv("DOWNLOADER_TIMEOUT", "900")),
+        "site_analyzer": int(os.getenv("SITE_ANALYZER_TIMEOUT", "300")),
+        "default": int(os.getenv("TOOL_DEFAULT_TIMEOUT", "300")),
+    }
+    _timeouts = {k: max(1, int(v) * LOCAL_TIMEOUT_MULTIPLIER) for k, v in _timeouts.items()}
     return {
         "root": root,
         "ollama_model": os.getenv("OLLAMA_MODEL", "llama3.1:8b"),
         "tool_timeouts": {
-            "transcriber": int(os.getenv("TRANSCRIBER_TIMEOUT", "600")),
-            "formatter": int(os.getenv("FORMATTER_TIMEOUT", "120")),
-            "interpreter": int(os.getenv("INTERPRETER_TIMEOUT", "600")),
-            "ingestor": int(os.getenv("INGESTOR_TIMEOUT", "240")),
-            "debate_builder": int(os.getenv("DEBATE_BUILDER_TIMEOUT", "900")),
-            "downloader": int(os.getenv("DOWNLOADER_TIMEOUT", "900")),
-            "site_analyzer": int(os.getenv("SITE_ANALYZER_TIMEOUT", "300")),
-            "default": int(os.getenv("TOOL_DEFAULT_TIMEOUT", "300")),
+            **_timeouts,
         },
     }
 
