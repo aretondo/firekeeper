@@ -771,7 +771,7 @@ def get_personas() -> list[dict]:
     # Cache curto para evitar spam de --list em cada rerun do Streamlit.
     cache = st.session_state.get("_personas_cache") or {}
     ts = float(cache.get("ts") or 0.0)
-    if cache.get("data") is not None and (time.time() - ts) < 8.0:
+    if cache.get("data") is not None and (time.time() - ts) < 60.0:
         return list(cache.get("data") or [])
 
     result = run_tool(str(TOOLS_DIR / "persona_manager.py"), "--list", timeout=30)

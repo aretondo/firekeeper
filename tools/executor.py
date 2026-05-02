@@ -370,17 +370,15 @@ def _resolve_downloaded_file_from_batch(
                 _idx = int(str(item_index).strip())
                 if 0 <= _idx < len(batch.get("items", [])):
                     _item = batch["items"][_idx]
-                    _tasks = _item.get("tasks", {}) or {}
                     _downloaded = (_item.get("downloaded_file") or "").strip()
-                    if _downloaded and _tasks.get("download") == "done":
+                    if _downloaded:
                         return _downloaded
             except Exception:
                 pass
 
         for item in batch.get("items", []):
-            tasks = item.get("tasks", {}) or {}
             downloaded = (item.get("downloaded_file") or "").strip()
-            if downloaded and tasks.get("download") == "done":
+            if downloaded:
                 return downloaded
     except Exception as exc:
         log(f"não foi possível resolver downloaded_file via batch_manager: {exc}")
@@ -405,6 +403,26 @@ def _resolve_downloaded_file_from_result(result: dict[str, Any], cfg: dict[str, 
     batch_id = (result.get("batch_id") or "").strip()
     if batch_id:
         return _resolve_downloaded_file_from_batch(cfg, persona, batch_id)
+    return ""
+
+
+def _resolve_downloaded_file_by_url(cfg: dict[str, Any], persona: str, source_url: str) -> str:
+    """Procura arquivo baixado para a URL em qualquer batch da persona."""
+    if not cfg or not persona or not source_url:
+        return ""
+    try:
+        from batch_manager import AppConfig as _BatchCfg, list_batches as _list_batches, load_batch as _load_batch
+
+        for _bid in _list_batches(persona, _BatchCfg()):
+            batch = _load_batch(_bid, persona, _BatchCfg())
+            for item in batch.get("items", []):
+                if str(item.get("url", "")).strip() != str(source_url).strip():
+                    continue
+                downloaded = str(item.get("downloaded_file", "") or "").strip()
+                if downloaded:
+                    return downloaded
+    except Exception:
+        return ""
     return ""
 
 
@@ -474,6 +492,7 @@ def _hydrate_context_for_step(
     cli_args: dict[str, Any],
     persona: str,
     cfg: dict[str, Any],
+    all_steps: list[dict[str, Any]] | None = None,
 ) -> None:
     """Rehidrata contexto entre chamadas incrementais (--limit 1).
 
@@ -491,6 +510,14 @@ def _hydrate_context_for_step(
         _downloaded = _resolve_downloaded_file_from_batch(cfg, persona, batch_id, item_index)
         if _downloaded:
             context["downloaded_file"] = _downloaded
+
+    if batch_id and not context.get("downloaded_file"):
+        _item = _resolve_batch_item(cfg, persona, batch_id, item_index)
+        _item_url = str((_item or {}).get("url", "")).strip()
+        if _item_url:
+            _downloaded = _resolve_downloaded_file_by_url(cfg, persona, _item_url)
+            if _downloaded:
+                context["downloaded_file"] = _downloaded
 
     if batch_id and tool_name in {"content_classifier", "formatter", "interpreter"} and not context.get("raw_file"):
         _raw = _resolve_raw_file_from_batch(cfg, persona, batch_id, item_index)
@@ -872,7 +899,7 @@ def execute_meta_plan(
             raw_args.setdefault("persona", persona)
 
         cli_args = _substitute_template_vars(raw_args, context)
-        _hydrate_context_for_step(context, tool_name, cli_args, persona, cfg)
+        _hydrate_context_for_step(context, tool_name, cli_args, persona, cfg, all_steps)
         cli_args = _substitute_template_vars(raw_args, context)
 
         # Detecta placeholders não resolvidos (ex: file="<caminho_do_arquivo.mp3>")
@@ -1104,10 +1131,16 @@ def execute_meta_plan(
             "engine": _telemetry["engine"],
         })
 
+        _step_fields = {"elapsed_seconds": _elapsed, "started_at": _dt_started, "ended_at": _dt_ended}
+        if tool_name == "downloader":
+            _dl_file = _resolve_downloaded_file_from_result(result, cfg, persona)
+            if _dl_file:
+                _step_fields["downloaded_file"] = _dl_file
+
         update_plan_state(
             plan_id, persona, "running",
             step_index=step_idx, step_status=step_status,
-            step_fields={"elapsed_seconds": _elapsed, "started_at": _dt_started, "ended_at": _dt_ended},
+            step_fields=_step_fields,
             execution_entry={
                 "event": f"step_{tool_name}",
                 "status": step_status,
@@ -1119,6 +1152,10 @@ def execute_meta_plan(
             all_steps[step_idx]["elapsed_seconds"] = _elapsed
             all_steps[step_idx]["started_at"] = _dt_started
             all_steps[step_idx]["ended_at"] = _dt_ended
+            if tool_name == "downloader":
+                _dl_file = _resolve_downloaded_file_from_result(result, cfg, persona)
+                if _dl_file:
+                    all_steps[step_idx]["downloaded_file"] = _dl_file
 
         _enrich_meta_context(context, tool_name, result, cfg)
         chunks_total += result.get("chunks_inserted", 0)
