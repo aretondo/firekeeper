@@ -417,10 +417,47 @@ def _merge_default_pipeline_with_planned(
             else:
                 prefix_extra.append(step)
 
+    def _merge_value_keep_default_if_empty(default_val: Any, override_val: Any) -> Any:
+        # Evita que o planner apague campos obrigatórios com strings vazias/None.
+        if override_val is None:
+            return default_val
+        if isinstance(override_val, str) and not override_val.strip():
+            return default_val
+        if isinstance(override_val, list) and not override_val:
+            return default_val
+        if isinstance(override_val, dict) and not override_val:
+            return default_val
+        return override_val
+
+    def _merge_step(default_step: dict[str, Any], planned_step: dict[str, Any] | None) -> dict[str, Any]:
+        if not planned_step:
+            return dict(default_step)
+
+        merged_step = dict(default_step)
+        for k, v in planned_step.items():
+            if k == "cli_args":
+                base_args = dict(default_step.get("cli_args", {}) or {})
+                over_args = dict(v or {}) if isinstance(v, dict) else {}
+                for arg_key, arg_val in over_args.items():
+                    base_args[arg_key] = _merge_value_keep_default_if_empty(base_args.get(arg_key), arg_val)
+                merged_step["cli_args"] = base_args
+            else:
+                merged_step[k] = _merge_value_keep_default_if_empty(merged_step.get(k), v)
+
+        # Mantém dependências do default se o planner não trouxe dependências válidas.
+        _deps = merged_step.get("depends_on")
+        if not isinstance(_deps, list):
+            merged_step["depends_on"] = list(default_step.get("depends_on", []))
+        elif len(_deps) == 0 and default_step.get("depends_on"):
+            merged_step["depends_on"] = list(default_step.get("depends_on", []))
+
+        return merged_step
+
     merged: list[dict[str, Any]] = []
     merged.extend(prefix_extra)
     for default_step in default_steps:
-        merged.append(dict(replacements.get(default_step.get("tool", ""), default_step)))
+        tool_name = default_step.get("tool", "")
+        merged.append(_merge_step(default_step, replacements.get(tool_name)))
     merged.extend(suffix_extra)
 
     for i, step in enumerate(merged):
