@@ -116,6 +116,45 @@ _ROOMS_UI = {
         "description": "Debates entre personas",
     },
 }
+
+
+def _plan_room(plan: dict) -> str:
+    metadata = plan.get("metadata") or {}
+    room = str(metadata.get("room") or "").strip()
+    return room or "sala_de_aula"
+
+
+def _load_open_plans_for_persona(persona: str, room: str) -> dict[str, dict]:
+    if not persona:
+        return {}
+    try:
+        sys.path.insert(0, str(TOOLS_DIR))
+        from plan_store import list_plans as _list_plans, load_plan as _load_plan
+
+        active_states = {"planning", "running", "standby", "resuming", "error", "cancelled"}
+        if room == "atelie":
+            # No Atelier, permitimos reabrir planos já concluídos para continuar refinando.
+            active_states.add("done")
+        listed = _list_plans(persona)
+        loaded: dict[str, dict] = {}
+        for summary in listed:
+            if summary.get("state") not in active_states:
+                continue
+            try:
+                full_plan = _load_plan(summary["plan_id"], persona)
+            except Exception:
+                continue
+            if len(full_plan.get("steps", []) or []) == 0:
+                continue
+            if _plan_room(full_plan) != room:
+                continue
+            loaded[summary["plan_id"]] = full_plan
+        return loaded
+    except Exception as e:
+        print(f"[app] Erro ao carregar planos ativos: {e}", file=sys.stderr)
+        return {}
+
+
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
@@ -132,34 +171,15 @@ if not st.session_state.active_persona:
         st.session_state.active_persona = "proadi-susi"
 
 # ---------------------------------------------------------------------------
-# Startup: carrega planos ativos do plan_store (não-done/error)
+# Startup: carrega planos ativos do plan_store filtrados pela sala ativa
 # ---------------------------------------------------------------------------
 
 if not st.session_state.open_plans and st.session_state.active_persona:
-    try:
-        sys.path.insert(0, str(TOOLS_DIR))
-        from plan_store import list_plans as _list_plans, load_plan as _load_plan
-        # Carregamos praticamente todos os estados, exceto 'done' se estiver muito antigo
-        _active_states = {"planning", "running", "standby", "resuming", "error", "cancelled"}
-        _listed = _list_plans(st.session_state.active_persona)
-        
-        _loaded_active = {}
-        for p in _listed:
-            if p.get("state") in _active_states:
-                # Carrega o plano completo (com steps) para o session_state
-                try:
-                    full_plan = _load_plan(p["plan_id"], st.session_state.active_persona)
-                    _loaded_active[p["plan_id"]] = full_plan
-                except Exception:
-                    _loaded_active[p["plan_id"]] = p # fallback para o resumo
-        
-        if _loaded_active:
-            st.session_state.open_plans = _loaded_active
-            if not st.session_state.active_plan_id:
-                # Seleciona o plano mais recente automaticamente
-                st.session_state.active_plan_id = list(_loaded_active.keys())[-1]
-    except Exception as e:
-        print(f"[app] Erro ao carregar planos iniciais: {e}", file=sys.stderr)
+    st.session_state.open_plans = _load_open_plans_for_persona(
+        st.session_state.active_persona,
+        st.session_state.get("active_room", "sala_de_aula"),
+    )
+    st.session_state.active_plan_id = None
 
 apply_theme(st.session_state.theme)
 
@@ -292,6 +312,8 @@ def _build_tools_trace_markdown(steps_run: list[dict], status: str = "") -> str:
 
 
 def _publish_execution_trace_in_chat(exec_result: dict) -> None:
+    if st.session_state.get("active_room", "sala_de_aula") == "atelie":
+        return
     steps_run = exec_result.get("steps_run", []) or []
     md = _build_tools_trace_markdown(steps_run, status=exec_result.get("status", ""))
     _audit = exec_result.get("auto_remediation_audit", []) or []
@@ -367,6 +389,8 @@ def _publish_execution_trace_in_chat(exec_result: dict) -> None:
 
 def _open_plan_in_chat(plan_id: str, plan: dict) -> None:
     """Publica no chat o contexto do plano selecionado (estado + próximos passos)."""
+    if st.session_state.get("active_room", "sala_de_aula") == "atelie":
+        return
     state = str(plan.get("state", "")).strip() or "unknown"
     pending = [s for s in plan.get("steps", []) if s.get("status", "pending") == "pending"]
     pending.sort(key=lambda s: int(s.get("step", 10**9)) if str(s.get("step", "")).isdigit() else 10**9)
@@ -1235,6 +1259,81 @@ def _slugify(text: str) -> str:
     return s.strip("_") or "aprendizado"
 
 
+def _atelier_plan_md_path(plan_id: str, persona: str) -> Path:
+    d = DATA_DIR / "atelier" / persona
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{plan_id}.md"
+
+
+def _ensure_atelier_plan_md(plan_id: str, persona: str, goal: str = "") -> Path:
+    p = _atelier_plan_md_path(plan_id, persona)
+    if p.exists():
+        return p
+    _goal = (goal or "Criação em andamento no Atelier").strip()
+    p.write_text(
+        "\n".join([
+            f"# Atelier — {plan_id}",
+            "",
+            f"Objetivo: {_goal}",
+            "",
+            "---",
+            "",
+            "## Rascunho",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    return p
+
+
+def _append_atelier_md(plan_id: str, persona: str, role: str, text: str, goal: str = "") -> None:
+    if not plan_id or not persona:
+        return
+    body = (text or "").strip()
+    if not body:
+        return
+    # Evita poluir o rascunho com mensagens estritamente técnicas.
+    _skip_signals = ["Rastro de execução", "Ver tools/modelos usados", "Plano criado:"]
+    if any(sig.lower() in body.lower() for sig in _skip_signals):
+        return
+    p = _ensure_atelier_plan_md(plan_id, persona, goal=goal)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    heading = "## Usuário" if role == "user" else "## Assistente"
+    with p.open("a", encoding="utf-8") as f:
+        f.write(f"\n{heading} ({ts})\n\n{body}\n")
+
+
+def _create_training_plan_from_atelier_md(plan_id: str, persona: str) -> dict:
+    md_path = _atelier_plan_md_path(plan_id, persona)
+    if not md_path.exists():
+        return {"error": f"Arquivo de atelier não encontrado: {md_path}", "step": "atelier_train"}
+
+    _cls = run_tool(
+        str(TOOLS_DIR / "source_classifier.py"),
+        "--files", str(md_path),
+        timeout=30,
+    )
+    if is_error(_cls):
+        return _cls
+
+    detected = _cls.get("sources", []) or []
+    context = {
+        "persona": persona,
+        "memory_context": st.session_state.get("memory_context", {}),
+        "entities": {"persona": persona, "question": f"Treinar com markdown do atelier {plan_id}"},
+        "constraints": ["canonical_pipeline_first"],
+        "detected_sources": detected,
+        "room": "sala_de_aula",
+    }
+    return run_tool(
+        str(TOOLS_DIR / "meta_planner.py"),
+        "--goal", f"Ingerir e memorizar conteúdo (arquivo local) para a persona {persona}",
+        "--persona", persona,
+        "--context-json", json.dumps(context),
+        timeout=120,
+    )
+
+
 def _save_generated_answer_as_learning(persona: str) -> dict:
     answer = (st.session_state.get("last_generated_answer") or "").strip()
     goal = (st.session_state.get("last_generated_goal") or "").strip()
@@ -1577,24 +1676,15 @@ with st.sidebar:
         if selected_persona != prev_persona:
             st.session_state.active_persona = selected_persona
             st.session_state.active_plan_id = None
-            st.session_state.open_plans = {}
+            st.session_state.open_plans = _load_open_plans_for_persona(
+                selected_persona,
+                st.session_state.get("active_room", "sala_de_aula"),
+            )
             st.session_state.chat_history = []  # limpa chat ao trocar persona
+            st.session_state.pop("exec_plan_selector", None)
             # Persiste a seleção em disco
             try:
                 (ROOT / "data" / ".last_persona").write_text(selected_persona, encoding="utf-8")
-            except Exception:
-                pass
-            try:
-                sys.path.insert(0, str(TOOLS_DIR))
-                from plan_store import list_plans as _lp
-                _active_states = {"planning", "running", "standby", "resuming"}
-                _plist = _lp(selected_persona)
-                _pactive = {p["plan_id"]: p for p in _plist
-                            if p.get("state") in _active_states
-                            and len(p.get("steps", [])) > 0}
-                st.session_state.open_plans = _pactive
-                if _pactive:
-                    st.session_state.active_plan_id = list(_pactive.keys())[-1]
             except Exception:
                 pass
             st.rerun()
@@ -1651,8 +1741,18 @@ with st.sidebar:
         label_visibility="visible",
     )
     if _sel_room != _cur_room:
+        _old_pid = st.session_state.get("active_plan_id")
+        if _old_pid:
+            st.session_state.setdefault("plan_chat_histories", {})
+            st.session_state["plan_chat_histories"][_old_pid] = list(st.session_state.chat_history)
         st.session_state.active_room = _sel_room
-        st.session_state.chat_history = []  # limpa chat ao trocar de sala
+        st.session_state.open_plans = _load_open_plans_for_persona(
+            st.session_state.active_persona,
+            _sel_room,
+        )
+        st.session_state.active_plan_id = None
+        st.session_state.chat_history = []  # ao trocar de sala, começa sempre em <Novo>
+        st.session_state.pop("exec_plan_selector", None)
         st.rerun()
     st.caption(_ROOMS_UI[_sel_room]["description"])
 
@@ -1821,87 +1921,92 @@ if st.session_state.get("show_debate_modal") and st.session_state.get("active_de
     debate_modal(st.session_state.get("active_debate_file", ""))
 
 with col_exec:
-    # Título com botão apagar plano
-    _hdr_col, _del_col = st.columns([5, 1])
-    with _hdr_col:
-        st.subheader("📋 Execução")
+    _exec_room = st.session_state.get("active_room", "sala_de_aula")
     _active_plan_id = st.session_state.get("active_plan_id")
     _open_plans = st.session_state.get("open_plans", {})
-    with _del_col:
-        if _active_plan_id and _active_plan_id in _open_plans:
-            if st.button("🗑", key="btn_delete_plan", help="Apagar este plano"):
-                # Remove do session_state e do plan_store (muda state para 'cancelled')
-                try:
-                    _plan_persona = _open_plans[_active_plan_id].get("persona") or st.session_state.active_persona
-                    sys.path.insert(0, str(TOOLS_DIR))
-                    from plan_store import update_plan_state as _ups
-                    _ups(_active_plan_id, _plan_persona, "cancelled")
-                except Exception:
-                    pass
-                del st.session_state.open_plans[_active_plan_id]
-                st.session_state.active_plan_id = (
-                    list(st.session_state.open_plans.keys())[-1]
-                    if st.session_state.open_plans else None
-                )
-                st.rerun()
 
-    # Selectbox de planos — sempre visível
-    _open_plans = st.session_state.get("open_plans", {})
-    _plan_options = ["(Novo)"] + [
-        f"📋 {v.get('goal','')[:35]} [{v.get('state','')}]"
-        for k, v in _open_plans.items()
-    ]
-    _plan_ids = [None] + list(_open_plans.keys())
-    _cur_pid = st.session_state.get("active_plan_id")
-    # Se um novo plano acabou de ser criado, força a seleção dele
-    _force_pid = st.session_state.pop("_new_plan_select", None)
-    if _force_pid and _force_pid in _plan_ids:
-        _cur_pid = _force_pid
-        st.session_state.active_plan_id = _force_pid
-    _cur_idx = _plan_ids.index(_cur_pid) if _cur_pid in _plan_ids else 0
-    # Evita warning do Streamlit: não setar Session State e index no mesmo render
-    if "exec_plan_selector" not in st.session_state:
-        st.session_state["exec_plan_selector"] = _cur_idx
-    elif _force_pid and _force_pid in _plan_ids:
-        st.session_state["exec_plan_selector"] = _cur_idx
-    if "exec_plan_selector" in st.session_state:
-        _sel_idx = st.selectbox(
-            "Plano ativo",
-            options=range(len(_plan_options)),
-            format_func=lambda i: _plan_options[i],
-            label_visibility="collapsed",
-            key="exec_plan_selector",
-        )
-    else:
-        _sel_idx = st.selectbox(
-            "Plano ativo",
-            options=range(len(_plan_options)),
-            format_func=lambda i: _plan_options[i],
-            index=_cur_idx,
-            label_visibility="collapsed",
-            key="exec_plan_selector",
-        )
-    if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
-        # Salva histórico atual no plano antigo antes de trocar
-        _old_pid = st.session_state.get("active_plan_id")
-        if _old_pid:
-            st.session_state.setdefault("plan_chat_histories", {})
-            st.session_state["plan_chat_histories"][_old_pid] = list(st.session_state.chat_history)
-        # Carrega histórico do novo plano (vazio se nunca teve)
-        _new_pid = _plan_ids[_sel_idx]
-        st.session_state.active_plan_id = _new_pid
-        if _new_pid:
-            st.session_state.chat_history = list(
-                st.session_state.get("plan_chat_histories", {}).get(_new_pid, [])
+    if _exec_room != "atelie":
+        # Título com botão apagar plano
+        _hdr_col, _del_col = st.columns([5, 1])
+        with _hdr_col:
+            st.subheader("📋 Execução")
+        with _del_col:
+            if _active_plan_id and _active_plan_id in _open_plans:
+                if st.button("🗑", key="btn_delete_plan", help="Apagar este plano"):
+                    # Remove do session_state e do plan_store (muda state para 'cancelled')
+                    try:
+                        _plan_persona = _open_plans[_active_plan_id].get("persona") or st.session_state.active_persona
+                        sys.path.insert(0, str(TOOLS_DIR))
+                        from plan_store import update_plan_state as _ups
+                        _ups(_active_plan_id, _plan_persona, "cancelled")
+                    except Exception:
+                        pass
+                    del st.session_state.open_plans[_active_plan_id]
+                    st.session_state.active_plan_id = (
+                        list(st.session_state.open_plans.keys())[-1]
+                        if st.session_state.open_plans else None
+                    )
+                    st.rerun()
+
+        # Selectbox de planos — sempre visível (exceto Atelier)
+        _plan_options = ["(Novo)"] + [
+            f"📋 {v.get('goal','')[:35]} [{v.get('state','')}]"
+            for k, v in _open_plans.items()
+        ]
+        _plan_ids = [None] + list(_open_plans.keys())
+        _cur_pid = st.session_state.get("active_plan_id")
+        # Se um novo plano acabou de ser criado, força a seleção dele
+        _force_pid = st.session_state.pop("_new_plan_select", None)
+        if _force_pid and _force_pid in _plan_ids:
+            _cur_pid = _force_pid
+            st.session_state.active_plan_id = _force_pid
+        _cur_idx = _plan_ids.index(_cur_pid) if _cur_pid in _plan_ids else 0
+        # Evita warning do Streamlit: não setar Session State e index no mesmo render
+        if "exec_plan_selector" not in st.session_state:
+            st.session_state["exec_plan_selector"] = _cur_idx
+        elif _force_pid and _force_pid in _plan_ids:
+            st.session_state["exec_plan_selector"] = _cur_idx
+        if "exec_plan_selector" in st.session_state:
+            _sel_idx = st.selectbox(
+                "Plano ativo",
+                options=range(len(_plan_options)),
+                format_func=lambda i: _plan_options[i],
+                label_visibility="collapsed",
+                key="exec_plan_selector",
             )
         else:
-            st.session_state.chat_history = []
-        st.rerun()
+            _sel_idx = st.selectbox(
+                "Plano ativo",
+                options=range(len(_plan_options)),
+                format_func=lambda i: _plan_options[i],
+                index=_cur_idx,
+                label_visibility="collapsed",
+                key="exec_plan_selector",
+            )
+        if _plan_ids[_sel_idx] != st.session_state.get("active_plan_id"):
+            # Salva histórico atual no plano antigo antes de trocar
+            _old_pid = st.session_state.get("active_plan_id")
+            if _old_pid:
+                st.session_state.setdefault("plan_chat_histories", {})
+                st.session_state["plan_chat_histories"][_old_pid] = list(st.session_state.chat_history)
+            # Carrega histórico do novo plano (vazio se nunca teve)
+            _new_pid = _plan_ids[_sel_idx]
+            st.session_state.active_plan_id = _new_pid
+            if _new_pid:
+                st.session_state.chat_history = list(
+                    st.session_state.get("plan_chat_histories", {}).get(_new_pid, [])
+                )
+            else:
+                st.session_state.chat_history = []
+            st.rerun()
 
-    _active_plan_id = st.session_state.get("active_plan_id")
-    _open_plans = st.session_state.get("open_plans", {})
+        _active_plan_id = st.session_state.get("active_plan_id")
+        _open_plans = st.session_state.get("open_plans", {})
+    else:
+        st.subheader("🎨 Atelier")
+        st.caption("Processo fluido: planos ocultos na interface.")
 
-    if _active_plan_id and _active_plan_id in _open_plans:
+    if _exec_room != "atelie" and _active_plan_id and _active_plan_id in _open_plans:
         _plan = _open_plans[_active_plan_id]
         _plan_persona = _plan.get("persona") or st.session_state.active_persona
         _plan = _sanitize_plan_consistency(_active_plan_id, _plan_persona, _plan)
@@ -2031,39 +2136,90 @@ with col_exec:
                 _timer = _format_step_timer(_s)
                 st.markdown(f"{_si} {_s.get('title') or _s.get('tool', '?')}{_timer}")
         else:
-            st.caption("Nenhum plano ativo.")
+            _room = st.session_state.get("active_room", "sala_de_aula")
+            if _room == "sala_de_aula":
+                st.info("Nenhum plano ativo nesta sala. Inicie um novo treino para criar um plano de execução.")
+            elif _room == "atelie":
+                st.info(
+                    "Nenhum plano ativo no Atelier.\n\n"
+                    "Converse no chat para definir objetivo e formato. "
+                    "Quando o plano estiver pronto, você escolhe iniciar ou refinar antes."
+                )
+            else:
+                st.info("Nenhum plano de debate ativo. Descreva o tema no chat para montar um novo debate.")
+
+    _room_exec = st.session_state.get("active_room", "sala_de_aula")
+    _pid_exec = st.session_state.get("active_plan_id")
+    _plan_exec = st.session_state.get("open_plans", {}).get(_pid_exec, {}) if _pid_exec else {}
+    if _room_exec == "atelie" and _pid_exec and _plan_exec:
+        _persona_exec = _plan_exec.get("persona") or st.session_state.active_persona
+        _goal_exec = _plan_exec.get("goal", "")
+        _md_path = _ensure_atelier_plan_md(_pid_exec, _persona_exec, goal=_goal_exec)
+        _md_content = _md_path.read_text(encoding="utf-8") if _md_path.exists() else ""
+
+        st.divider()
+        st.caption("📝 Preview Markdown (Atelier)")
+        if _md_content.strip():
+            st.markdown(_md_content)
+        else:
+            st.caption("Rascunho vazio por enquanto.")
+
+        _md_btn_train, _md_btn_down = st.columns(2)
+        with _md_btn_train:
+            if st.button("Criar Plano de Treino", key=f"atelier_train_{_pid_exec}", use_container_width=True):
+                _train = _create_training_plan_from_atelier_md(_pid_exec, _persona_exec)
+                if is_error(_train):
+                    chat_add("assistant", f"❌ Falha ao criar plano de treino: {_train.get('error', 'erro desconhecido')}")
+                else:
+                    _tpid = _train.get("plan_id") or ((_train.get("plan") or {}).get("plan_id", ""))
+                    chat_add(
+                        "assistant",
+                        "✅ Plano de treino criado na Sala de Aula. "
+                        f"ID: `{_tpid}`. Ao mudar para a Sala de Aula, ele aparecerá no combo de planos.",
+                    )
+                st.rerun()
+        with _md_btn_down:
+            st.download_button(
+                "Download",
+                data=_md_content.encode("utf-8"),
+                file_name=_md_path.name,
+                mime="text/markdown",
+                key=f"atelier_md_download_{_pid_exec}",
+                use_container_width=True,
+            )
 
     st.divider()
-    st.caption("📚 Debates concluídos")
-    _saved_debates = _list_saved_debates()
-    if _saved_debates:
-        _debate_labels = [p.name for p in _saved_debates]
-        _selected_label = st.selectbox(
-            "Selecionar debate",
-            options=_debate_labels,
-            key="saved_debate_selector",
-            label_visibility="collapsed",
-        )
-        _selected_file = next((p for p in _saved_debates if p.name == _selected_label), None)
-        if _selected_file:
-            st.caption(str(_selected_file))
-            _hist_open_col, _hist_down_col = st.columns(2)
-            with _hist_open_col:
-                if st.button("Abrir Debate", key=f"open_saved_debate_{_selected_file.name}"):
-                    st.session_state.active_debate_file = str(_selected_file)
-                    st.session_state.show_debate_modal = True
-                    st.rerun()
-            with _hist_down_col:
-                st.download_button(
-                    "Baixar Markdown",
-                    data=_selected_file.read_bytes(),
-                    file_name=_selected_file.name,
-                    mime="text/markdown",
-                    key=f"download_saved_debate_{_selected_file.name}",
-                    use_container_width=True,
-                )
-    else:
-        st.caption("Nenhum debate salvo ainda.")
+    if st.session_state.get("active_room", "sala_de_aula") == "sala_de_debates":
+        st.caption("📚 Debates concluídos")
+        _saved_debates = _list_saved_debates()
+        if _saved_debates:
+            _debate_labels = [p.name for p in _saved_debates]
+            _selected_label = st.selectbox(
+                "Selecionar debate",
+                options=_debate_labels,
+                key="saved_debate_selector",
+                label_visibility="collapsed",
+            )
+            _selected_file = next((p for p in _saved_debates if p.name == _selected_label), None)
+            if _selected_file:
+                st.caption(str(_selected_file))
+                _hist_open_col, _hist_down_col = st.columns(2)
+                with _hist_open_col:
+                    if st.button("Abrir Debate", key=f"open_saved_debate_{_selected_file.name}"):
+                        st.session_state.active_debate_file = str(_selected_file)
+                        st.session_state.show_debate_modal = True
+                        st.rerun()
+                with _hist_down_col:
+                    st.download_button(
+                        "Baixar Markdown",
+                        data=_selected_file.read_bytes(),
+                        file_name=_selected_file.name,
+                        mime="text/markdown",
+                        key=f"download_saved_debate_{_selected_file.name}",
+                        use_container_width=True,
+                    )
+        else:
+            st.caption("Nenhum debate salvo ainda.")
 
     # Botão ligar/desligar meta_planner
     st.divider()
@@ -2192,11 +2348,12 @@ if st.session_state.get("_resume_from_step_request"):
 
 if st.session_state.pending_action:
     pending = st.session_state.pending_action
-    persona_p = pending["persona"]
-    source = pending["source_label"]
-    preview = pending["preview"]
+    _ptype = str(pending.get("type", ""))
+    persona_p = pending.get("persona", st.session_state.get("active_persona", ""))
+    source = pending.get("source_label", "")
+    preview = pending.get("preview", "")
 
-    if pending.get("type") == "lobotomize":
+    if _ptype == "lobotomize":
         # Card especial para confirmação de deleção de memória
         docs = pending.get("docs", [])
         query = pending.get("query", "")
@@ -2236,6 +2393,45 @@ if st.session_state.pending_action:
                     st.session_state.pending_action = None
                     chat_add("user", "Cancelar.")
                     chat_add("assistant", "Ok, não apaguei nada. A memória permanece intacta.")
+                    st.rerun()
+    elif _ptype == "atelier_start_plan":
+        _plan_id = str(pending.get("plan_id", "")).strip()
+        _plan_preview = str(pending.get("plan_preview", "")).strip()
+        with st.chat_message("assistant"):
+            st.markdown(
+                f"🎨 **Plano do Atelier pronto para iniciar**\n\n"
+                f"Plano: `{_plan_id}`\n\n"
+                f"{_plan_preview}\n\n"
+                f"Deseja iniciar agora ou prefere refinar no chat antes de executar?"
+            )
+            c1, c2, _ = st.columns([1, 1, 5])
+            with c1:
+                if st.button(
+                    "▶️ Iniciar plano",
+                    type="primary",
+                    key="atelier_plan_start_yes",
+                    disabled=st.session_state.pipeline_running,
+                ):
+                    action = st.session_state.pending_action
+                    st.session_state.pending_action = None
+                    chat_add("user", "Iniciar plano do Atelier.")
+                    st.session_state["_resume_plan_request"] = {
+                        "plan_id": action.get("plan_id", ""),
+                        "persona": action.get("persona", st.session_state.active_persona),
+                    }
+                    st.rerun()
+            with c2:
+                if st.button(
+                    "✏️ Refinar antes",
+                    key="atelier_plan_start_no",
+                    disabled=st.session_state.pipeline_running,
+                ):
+                    st.session_state.pending_action = None
+                    chat_add("user", "Refinar antes de iniciar.")
+                    chat_add(
+                        "assistant",
+                        "Perfeito. Me diga os ajustes e eu refino o plano antes de executar.",
+                    )
                     st.rerun()
     else:
         with st.chat_message("assistant"):
@@ -2315,6 +2511,12 @@ if st.session_state.pending_action:
         if action.get("type") == "lobotomize":
             chat_add("user", "Sim, apagar.")
             st.session_state["_pending_lobotomize"] = action
+        elif action.get("type") == "atelier_start_plan":
+            chat_add("user", "Iniciar plano do Atelier.")
+            st.session_state["_resume_plan_request"] = {
+                "plan_id": action.get("plan_id", ""),
+                "persona": action.get("persona", st.session_state.active_persona),
+            }
         else:
             st.session_state.pipeline_running = True
             chat_add("user", "Sim, guardar.")
@@ -2326,6 +2528,8 @@ if st.session_state.pending_action:
         chat_add("user", "Não.")
         if pending_type == "lobotomize":
             chat_add("assistant", "Ok, não apaguei nada. A memória permanece intacta.")
+        elif pending_type == "atelier_start_plan":
+            chat_add("assistant", "Perfeito. Vamos refinar o plano no chat antes de iniciar.")
         else:
             chat_add(
                 "assistant",
@@ -2383,6 +2587,19 @@ if _suggestions and not _has_standby_pre:
             chat_add("assistant", f"🎯 Aplicando sugestão {_idx + 1}: {_selected.get('label', 'opção')}")
             st.session_state.post_pipeline_suggestions = []
 
+_room_now = st.session_state.get("active_room", "sala_de_aula")
+_is_internal_pipeline_cmd = bool(re.match(r"^atelier_[a-z0-9_]+(\s+--persona\s+\S+)?$", _intent_input.strip().lower()))
+if _room_now == "atelie" and _is_internal_pipeline_cmd:
+    _active_pid_hint = st.session_state.get("active_plan_id")
+    if _active_pid_hint and _active_pid_hint in st.session_state.get("open_plans", {}):
+        chat_add(
+            "assistant",
+            "Esse comando é o nome interno de uma pipe do Atelier. "
+            "Descreva o ajuste desejado no conteúdo e eu refino o plano atual.",
+        )
+        st.rerun()
+    _intent_input = f"criar conteúdo no atelier com base na memória: {_intent_input.strip()}"
+
 # Interpreta intenção via intent_parser
 with st.spinner("Interpretando..."):
     _chat_context_for_intent = _build_intent_chat_context()
@@ -2423,9 +2640,10 @@ _active_room = st.session_state.get("active_room", "sala_de_aula")
 
 _INGEST_ACTIONS = {"teach"}
 
-# Sala de Aula: bloqueia ações que NÃO sejam ingestão E que tenham URL/arquivo real
-# (permite "unknown" e requests sem fontes passarem — serão redirecionados pelo planner)
-_has_real_sources = bool(url) or bool(intent.get("detected_sources", []))
+# Real sources: only actual URLs or file paths — NOT the "__local_files__" placeholder
+# (that placeholder fires when the word 'arquivo' appears in the message, unrelated to real files).
+_url_sources = [s for s in intent.get("detected_sources", []) if s != "__local_files__"]
+_has_real_sources = bool(url) or bool(_url_sources)
 
 _looks_creative_request = bool(re.search(
     r"\b(palestra|aula|roteiro|script|escreva|crie|criar|texto|topicos|t[oó]picos|resumo|resuma)\b",
@@ -2433,25 +2651,24 @@ _looks_creative_request = bool(re.search(
     flags=re.IGNORECASE,
 ))
 
-# Ateliê: corrige intent equivocada para fluxo de criação por memória
-# quando não há fonte real de ingestão.
-if (
-    _active_room == "atelie"
-    and not _has_real_sources
-    and _looks_creative_request
-):
-    if action in {"teach", "unknown", "create_persona"}:
+# Atelier: reclassify misrouted intents and ALWAYS use meta_planner for creative tasks.
+# This handles cases like 'arquivo' triggering LOCAL_FILE_PATTERN in intent_parser.
+if _active_room == "atelie":
+    # teach without a real URL = user wants to create content, not ingest files
+    if action in _INGEST_ACTIONS and not bool(url):
         action = "ask"
         intent["action"] = "ask"
         intent["question"] = user_input
         intent["goal"] = user_input
-    intent["requires_plan"] = True
-    constraints = intent.get("constraints", []) or []
-    if "canonical_pipeline_first" not in constraints:
-        constraints.append("canonical_pipeline_first")
-    if "atelier_creation_from_memory" not in constraints:
-        constraints.append("atelier_creation_from_memory")
-    intent["constraints"] = constraints
+    # creative ask ALWAYS goes through meta_planner (memory_profile → reasoner)
+    if action == "ask" and _looks_creative_request:
+        intent["requires_plan"] = True
+        if not intent.get("goal"):
+            intent["goal"] = user_input
+        constraints = intent.get("constraints", []) or []
+        if "atelier_creation_from_memory" not in constraints:
+            constraints.append("atelier_creation_from_memory")
+        intent["constraints"] = constraints
 
 if _active_room == "sala_de_aula" and action not in _INGEST_ACTIONS and action != "unknown" and _has_real_sources:
     chat_add("assistant", (
@@ -2460,8 +2677,9 @@ if _active_room == "sala_de_aula" and action not in _INGEST_ACTIONS and action !
     ))
     st.rerun()
 
-# Ateliê: bloqueia ingestão APENAS se houver arquivos/URLs reais para ingerir
-if _active_room == "atelie" and action in _INGEST_ACTIONS and _has_real_sources:
+# Ateliê: bloqueia ingestão apenas se houver URL real para ingerir
+# (não bloqueia quando 'arquivo' aparece no texto sem ser um arquivo real para upload)
+if _active_room == "atelie" and action in _INGEST_ACTIONS and bool(url):
     chat_add("assistant", (
         "🎨 **Atelier** — aqui não há ingestão de dados.\n\n"
         "Para treinar a persona com novos arquivos, vá para a **Sala de Aula**."
@@ -2649,6 +2867,12 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
     if _new_plan_id:
         st.session_state.open_plans[_new_plan_id] = _new_plan
         st.session_state.active_plan_id = _new_plan_id
+        if _active_room == "atelie":
+            _ensure_atelier_plan_md(
+                _new_plan_id,
+                _new_plan.get("persona") or _plan_persona,
+                goal=_new_plan.get("goal", _goal),
+            )
         # Sinaliza ao selectbox para se auto-selecionar no próximo render
         st.session_state["_new_plan_select"] = _new_plan_id
         st.session_state.pop("exec_plan_selector", None)
@@ -2681,11 +2905,40 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         if _clarifs:
             _reply += "\n\n**Preciso de mais informações antes de começar:**\n"
             _reply += "\n".join(f"- {q}" for q in _clarifs)
-        chat_add("assistant", _reply)
+        # No Atelier, skips verbose plan message — only shows final answer or clarifications
+        if _active_room != "atelie":
+            chat_add("assistant", _reply)
+        elif _clarifs:
+            chat_add("assistant", "❓ **Preciso saber antes de criar o conteúdo:**\n" + "\n".join(f"- {q}" for q in _clarifs))
 
-        # Auto-executa se o plano tem steps e não precisa de clarificações
+        # Atelier: executa o plano silenciosamente e mostra só a resposta final no chat
         _plan_state = _new_plan.get("state", "")
-        if _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
+        if _active_room == "atelie" and _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
+            _atelier_exec_persona = _new_plan.get("persona") or _plan_persona
+            with st.spinner("🎨 Gerando conteúdo..."):
+                _atelier_exec_res = run_tool(
+                    str(TOOLS_DIR / "executor.py"),
+                    "--plan-id", _new_plan_id,
+                    "--persona", _atelier_exec_persona,
+                    timeout=300,
+                )
+            _reload_plan_from_store(_new_plan_id, _atelier_exec_persona)
+            _atelier_ans = (_atelier_exec_res.get("answer") or "").strip()
+            if is_error(_atelier_exec_res):
+                chat_add("assistant", f"❌ Erro ao gerar conteúdo: {_atelier_exec_res['error']}")
+            elif _atelier_ans:
+                st.session_state.last_generated_answer = _atelier_ans
+                st.session_state.last_generated_goal = _new_plan.get("goal", "")
+                _append_atelier_md(
+                    _new_plan_id, _atelier_exec_persona, "assistant", _atelier_ans,
+                    goal=_new_plan.get("goal", ""),
+                )
+                chat_add("assistant", _atelier_ans, sources=_atelier_exec_res.get("sources"))
+            else:
+                chat_add("assistant", "✅ Conteúdo gerado. Diga 'gere o markdown' para salvar em arquivo.")
+
+        # Auto-executa se o plano tem steps e não precisa de clarificações (non-Atelier)
+        elif _plan_state == "running" and _new_plan.get("steps") and not _clarifs:
             _exec_persona = _new_plan.get("persona") or _plan_persona
             with st.status(f"⚙️ Executando plano `{_new_plan_id}`...", expanded=True) as _exec_status:
                 _exec_progress_ph = st.empty()
@@ -2761,6 +3014,14 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
                         f"✅ **Plano concluído!** {_n_steps} step(s) executado(s).\n\n{_answer}",
                         sources=_sources if _sources else None,
                     )
+                    if _active_room == "atelie":
+                        _append_atelier_md(
+                            _new_plan_id,
+                            _exec_persona,
+                            "assistant",
+                            _answer,
+                            goal=_new_plan.get("goal", ""),
+                        )
                 else:
                     chat_add(
                         "assistant",
@@ -3088,6 +3349,38 @@ if action == "ask":
         )
         st.rerun()
 
+    _ask_room = st.session_state.get("active_room", "sala_de_aula")
+    _ask_lower = (question or "").lower()
+    _wants_md_file = _ask_room == "atelie" and bool(re.search(r"\b(arquivo\s*md|markdown|\.md|gera?r?\s+um\s+arquivo)\b", _ask_lower))
+    if _wants_md_file:
+        _pid = st.session_state.get("active_plan_id")
+        _last_gen = (st.session_state.get("last_generated_answer") or "").strip()
+        if not _pid or _pid not in st.session_state.get("open_plans", {}):
+            # No active plan — if there's a last generated answer, create a temp atelier file
+            if _last_gen:
+                _tmp_pid = f"adhoc_{int(__import__('time').time())}"
+                _tmp_path = _ensure_atelier_plan_md(_tmp_pid, intent_persona, goal="Conteúdo gerado no Atelier")
+                _append_atelier_md(_tmp_pid, intent_persona, "assistant", _last_gen, goal="")
+                chat_add("assistant", f"✅ Arquivo markdown pronto: `{_tmp_path}`\n\nUse o botão **Download** no preview do Atelier para baixar.")
+            else:
+                chat_add("assistant", "❓ Ainda não há conteúdo consolidado no Atelier para salvar em `.md`. Me peça primeiro um resumo/palestra.")
+            st.rerun()
+        _plan = st.session_state.open_plans.get(_pid, {})
+        _persona_md = _plan.get("persona") or intent_persona
+        _md_path = _ensure_atelier_plan_md(_pid, _persona_md, goal=_plan.get("goal", ""))
+        _md_text = _md_path.read_text(encoding="utf-8") if _md_path.exists() else ""
+        # Check for actual content after the header (---), not just frontmatter
+        _md_body = _md_text.split("---", 1)[-1].strip() if "---" in _md_text else _md_text.strip()
+        if len(_md_body) < 40:
+            if _last_gen:
+                _append_atelier_md(_pid, _persona_md, "assistant", _last_gen, goal=_plan.get("goal", ""))
+                _md_text = _md_path.read_text(encoding="utf-8") if _md_path.exists() else _md_text
+        chat_add(
+            "assistant",
+            f"✅ Arquivo markdown pronto: `{_md_path}`\n\nUse o botão **Download** no preview do Atelier para baixar.",
+        )
+        st.rerun()
+
     # Fallback: if user asked what was 'guardado' (what was saved), prefer memory summary
     q_lower = question.lower()
     if re.search(r"\b(guardou|salvou|foi guardado|foi salvo)\b", q_lower):
@@ -3131,6 +3424,8 @@ if action == "ask":
             sources = result.get("sources", [])
             steps = result.get("steps", [])
             iterations = result.get("iterations", 1)
+            st.session_state.last_generated_answer = answer
+            st.session_state.last_generated_goal = question
             # Mostra quantas buscas foram feitas como dica contextual
             search_steps = [s for s in steps if s.get("action") == "search"]
             hint = ""
@@ -3138,6 +3433,12 @@ if action == "ask":
                 queries = [s.get("query", "") for s in search_steps if s.get("query")]
                 hint = f"\n\n_Raciocínio: {iterations} iteração(ões) — buscas: {', '.join(f'`{q}`' for q in queries)}_"
             chat_add("assistant", answer + hint, sources=sources if sources else None)
+            if st.session_state.get("active_room", "sala_de_aula") == "atelie":
+                _pid = st.session_state.get("active_plan_id")
+                if _pid and _pid in st.session_state.get("open_plans", {}):
+                    _p = st.session_state.open_plans.get(_pid, {})
+                    _persona = _p.get("persona") or intent_persona
+                    _append_atelier_md(_pid, _persona, "assistant", answer, goal=_p.get("goal", ""))
         except Exception as exc:
             _ask_status.update(label="❌ Falha no reasoner", state="error")
             chat_add("assistant", f"❌ Erro na consulta: {exc}")

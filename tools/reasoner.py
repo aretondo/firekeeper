@@ -256,6 +256,12 @@ def _parse_llm_json(raw: str) -> dict[str, Any]:
 # Force-answer fallback
 # ---------------------------------------------------------------------------
 
+_CREATIVE_KEYWORDS = re.compile(
+    r"\b(palestra|aula|roteiro|script|escreva|escrever|crie|criar|texto|plano de aula|gera?r?|produz)\b",
+    re.IGNORECASE,
+)
+
+
 def _force_answer(
     question: str,
     persona_prompt: str,
@@ -266,17 +272,32 @@ def _force_answer(
     context_block = "\n\n".join(context_parts) if context_parts else "(sem contexto disponível)"
     if len(context_block) > MAX_CONTEXT_CHARS:
         context_block = context_block[:MAX_CONTEXT_CHARS] + "\n\n[contexto truncado]"
+
+    _is_creative = bool(_CREATIVE_KEYWORDS.search(question))
+
+    if _is_creative:
+        # Content creation: tell the model to WRITE the content, not list options
+        user_content = (
+            f"Produza o conteúdo solicitado abaixo, baseando-se nas informações do contexto.\n"
+            f"REGRAS OBRIGATÓRIAS:\n"
+            f"- Escreva o conteúdo COMPLETO e PRONTO — não liste opções, não dê sugestões, não diga 'aqui estão algumas palestras possíveis'\n"
+            f"- Se pedido uma palestra, escreva A palestra completa com introdução, tópicos e conclusão\n"
+            f"- Use a voz e o estilo da persona descrita no início do prompt\n"
+            f"- Baseie-se nos trechos de contexto para enriquecer o conteúdo\n\n"
+            f"--- CONTEXTO DA MEMÓRIA ---\n{context_block}\n--- FIM ---\n\n"
+            f"Solicitação: {question}"
+        )
+    else:
+        user_content = (
+            f"Com base nos trechos abaixo, responda à pergunta de forma completa.\n"
+            f"IMPORTANTE: os trechos podem estar em 1ª pessoa — nesse caso, o falante é a pessoa identificada no cabeçalho 'Fonte:' de cada trecho.\n\n"
+            f"--- CONTEXTO ---\n{context_block}\n--- FIM ---\n\n"
+            f"Pergunta: {question}"
+        )
+
     messages = [
         {"role": "system", "content": persona_prompt},
-        {
-            "role": "user",
-            "content": (
-                f"Com base nos trechos abaixo, responda à pergunta de forma completa.\n"
-                f"IMPORTANTE: os trechos podem estar em 1ª pessoa — nesse caso, o falante é a pessoa identificada no cabeçalho 'Fonte:' de cada trecho.\n\n"
-                f"--- CONTEXTO ---\n{context_block}\n--- FIM ---\n\n"
-                f"Pergunta: {question}"
-            ),
-        },
+        {"role": "user", "content": user_content},
     ]
     return _call_llm(messages, cfg)
 
@@ -320,6 +341,19 @@ def reason(
     context_parts: list[str] = []
     steps: list[dict[str, Any]] = []
     seen_queries: set[str] = set()
+
+    # Se a pergunta já é longa (contém perfil de memória embutido) E é um pedido criativo,
+    # pula o loop ReAct e vai direto para a geração de conteúdo \u2014 o contexto já está na questão.
+    _already_has_context = len(question) > 400 and bool(_CREATIVE_KEYWORDS.search(question))
+    if _already_has_context:
+        log("Pergunta longa com pedido criativo \u2014 gerando conte\u00fado diretamente (sem loop ReAct)")
+        answer_text = _force_answer(question, persona_prompt, [], cfg)
+        return {
+            "answer": answer_text,
+            "sources": [],
+            "steps": [{"iteration": 1, "action": "direct_answer", "reasoning": "question already contains memory context"}],
+            "iterations": 1,
+        }
 
     # Busca inicial automática com a pergunta original para já ter algum contexto
     log(f"Busca inicial: '{question[:80]}'")
@@ -407,6 +441,18 @@ def reason(
             }
 
         else:
+            # Verifica se o LLM respondeu em formato alternativo (ex: {"answer": "...", "text": "..."})
+            _alt_text = (decision.get("text") or decision.get("answer") or decision.get("response") or "").strip()
+            if _alt_text and len(_alt_text) > 30:
+                log(f"Campo alternativo aceito como resposta ({len(_alt_text)} chars)")
+                step_record["answer_length"] = len(_alt_text)
+                steps.append(step_record)
+                return {
+                    "answer": _alt_text,
+                    "sources": _dedup_sources(all_sources),
+                    "steps": steps,
+                    "iterations": step_i + 1,
+                }
             # JSON inesperado ou vazio — força resposta
             log(f"Ação desconhecida '{action}' ou JSON inválido — forçando resposta")
             step_record["raw"] = raw[:200]
