@@ -400,16 +400,21 @@ def _merge_default_pipeline_with_planned(
 
     core_order = [s.get("tool", "") for s in default_steps]
     core_set = set(core_order)
+    core_counts: dict[str, int] = {}
+    for _t in core_order:
+        core_counts[_t] = core_counts.get(_t, 0) + 1
 
-    replacements: dict[str, dict[str, Any]] = {}
+    replacements: dict[str, list[dict[str, Any]]] = {}
     prefix_extra: list[dict[str, Any]] = []
     suffix_extra: list[dict[str, Any]] = []
     seen_core = False
+    consumed_counts: dict[str, int] = {}
 
     for step in planned_steps or []:
         tool = step.get("tool", "")
-        if tool in core_set:
-            replacements.setdefault(tool, step)
+        if tool in core_set and consumed_counts.get(tool, 0) < core_counts.get(tool, 0):
+            replacements.setdefault(tool, []).append(step)
+            consumed_counts[tool] = consumed_counts.get(tool, 0) + 1
             seen_core = True
         else:
             if seen_core:
@@ -457,7 +462,9 @@ def _merge_default_pipeline_with_planned(
     merged.extend(prefix_extra)
     for default_step in default_steps:
         tool_name = default_step.get("tool", "")
-        merged.append(_merge_step(default_step, replacements.get(tool_name)))
+        _queue = replacements.get(tool_name, [])
+        _planned = _queue.pop(0) if _queue else None
+        merged.append(_merge_step(default_step, _planned))
     merged.extend(suffix_extra)
 
     for i, step in enumerate(merged):
@@ -500,6 +507,15 @@ def _is_atelier_talk_goal(goal: str) -> bool:
     has_talk = any(k in g for k in ["palestra", "3 tópicos", "3 topicos", "tópicos", "topicos"])
     has_memory = any(k in g for k in ["memória", "memoria", "boa nova", "na sua memória", "na memoria"])
     return has_talk and has_memory
+
+
+def _extract_talk_minutes(goal: str, default: int = 30) -> int:
+    g = (goal or "").lower()
+    m = re.search(r"\b(\d{1,3})\s*(?:min|mins|minuto|minutos)\b", g)
+    if not m:
+        return default
+    mins = int(m.group(1))
+    return max(5, min(mins, 120))
 
 
 def _is_memory_overview_goal(goal: str) -> bool:
@@ -571,6 +587,7 @@ def _build_atelier_talk_steps(goal: str, persona: str) -> list[dict[str, Any]]:
     g = (goal or "").lower()
     if "sobre " in g:
         q = (goal.split("sobre", 1)[1] or "").strip()
+    minutes = _extract_talk_minutes(goal, default=30)
     return [
         {
             "step": 0,
@@ -584,15 +601,73 @@ def _build_atelier_talk_steps(goal: str, persona: str) -> list[dict[str, Any]]:
         },
         {
             "step": 1,
-            "title": "Gerar palestra curta com 3 tópicos",
+            "title": "Selecionar categorias prioritárias da memória",
             "tool": "reasoner",
-            "description": "Cria palestra em tom da persona com base na memória e no perfil levantado",
+            "description": "Escolhe categorias mais adequadas para o objetivo e define foco temático",
             "cli_args": {
                 "persona": persona,
-                "question": "Com base no perfil da memória abaixo, escreva uma pequena palestra com 3 tópicos em tom da persona: {memory_profile_prompt}. Pedido do usuário: " + goal,
+                "question": (
+                    "Analise o perfil de memória abaixo e selecione de 4 a 6 categorias prioritárias para uma palestra. "
+                    "Para cada categoria, explique por que ela é adequada ao objetivo e sugira 2 termos de busca curtos. "
+                    "Retorne em markdown com seções claras. Perfil: {memory_profile_prompt}. Pedido do usuário: " + goal
+                ),
+            },
+            "produces": "selected_categories",
+            "depends_on": [0],
+            "status": "pending",
+        },
+        {
+            "step": 2,
+            "title": "Aprofundar pesquisa na memória com base nas categorias",
+            "tool": "reasoner",
+            "description": "Executa buscas adicionais orientadas pelas categorias selecionadas e coleta evidências",
+            "cli_args": {
+                "persona": persona,
+                "question": (
+                    "Usando as categorias priorizadas abaixo, faça buscas iterativas na memória e monte um dossiê em markdown "
+                    "com evidências por categoria (trechos, ideias centrais, conexões). "
+                    "Inclua lacunas e possíveis pontes entre temas. Categorias: {selected_categories}. Pedido: " + goal
+                ),
+            },
+            "produces": "category_research_notes",
+            "depends_on": [1],
+            "status": "pending",
+        },
+        {
+            "step": 3,
+            "title": "Montar estrutura detalhada da palestra",
+            "tool": "reasoner",
+            "description": "Gera roteiro completo com tempo por bloco, transições e objetivos de cada seção",
+            "cli_args": {
+                "persona": persona,
+                "question": (
+                    f"Com base nas notas de pesquisa a seguir, monte a arquitetura de uma palestra de {minutes} minutos: "
+                    "abertura, desenvolvimento em blocos, aplicações práticas, fechamento e chamada à ação. "
+                    "Distribua tempo por seção e justifique os blocos com base na memória. "
+                    "Notas: {category_research_notes}. Pedido: " + goal
+                ),
+            },
+            "produces": "talk_outline",
+            "depends_on": [2],
+            "status": "pending",
+        },
+        {
+            "step": 4,
+            "title": "Escrever versão completa da palestra em markdown",
+            "tool": "reasoner",
+            "description": "Redige a palestra final, integrada e pronta para uso, usando outline e evidências",
+            "cli_args": {
+                "persona": persona,
+                "question": (
+                    f"Escreva a palestra completa em markdown para aproximadamente {minutes} minutos, "
+                    "em tom da persona, usando o roteiro e as evidências abaixo. "
+                    "Requisitos: conteúdo contínuo (não lista de opções), títulos e subtítulos, "
+                    "transições naturais, exemplos concretos, conclusão forte e aplicação prática final. "
+                    "Roteiro: {talk_outline}. Evidências: {category_research_notes}. Pedido: " + goal
+                ),
             },
             "produces": "content_draft",
-            "depends_on": [0],
+            "depends_on": [3],
             "status": "pending",
         },
     ]
@@ -1033,15 +1108,47 @@ def initial_plan(
                 if urls: s.setdefault("cli_args", {})["url"] = urls[0]
                 log(f"injeção manual de fonte no step {t}")
 
+    _atelier_canonical = {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"}
     if default_steps:
-        steps = _merge_default_pipeline_with_planned(default_steps, steps)
-        log(f"pipe-base mesclada com planner: {len(default_steps)} step(s) base, {len(steps)} no total")
+        if default_pipeline_name in _atelier_canonical:
+            # No Ateliê canônico, preserva a pipe detalhada definida pelo sistema.
+            # O LLM atua criativamente na execução (reasoner), não sobrescrevendo os prompts dos steps.
+            steps = [dict(s) for s in default_steps]
+            for _i, _s in enumerate(steps):
+                _s["step"] = _i
+                _s.setdefault("status", "pending")
+                _deps = _s.get("depends_on", [])
+                if isinstance(_deps, list):
+                    _s["depends_on"] = [d for d in _deps if isinstance(d, int) and d < _i]
+                else:
+                    _s["depends_on"] = []
+            log(f"pipe-base canônica do ateliê preservada: {len(steps)} step(s)")
+        else:
+            steps = _merge_default_pipeline_with_planned(default_steps, steps)
+            log(f"pipe-base mesclada com planner: {len(default_steps)} step(s) base, {len(steps)} no total")
+
+    # Para pipes canônicas do Ateliê, evita "vazamento" de tools extras injetadas pelo LLM
+    # que não fazem parte do núcleo criativo (ex.: source_classifier sem args úteis).
+    if default_pipeline_name in _atelier_canonical:
+        _allowed_core = {"memory_profile", "reasoner", "context_note"}
+        _before = len(steps)
+        steps = [s for s in steps if _normalize_tool_name(str(s.get("tool", ""))) in _allowed_core]
+        if len(steps) != _before:
+            log(f"pipes extras removidas na canonical do ateliê: {_before - len(steps)} step(s)")
+        for _i, _s in enumerate(steps):
+            _s["step"] = _i
+            _s.setdefault("status", "pending")
+            _deps = _s.get("depends_on", [])
+            if isinstance(_deps, list):
+                _s["depends_on"] = [d for d in _deps if isinstance(d, int) and d < _i]
+            else:
+                _s["depends_on"] = []
 
     _state = parsed.get("state", "running")
     _clarifs = parsed.get("clarifications_needed", [])
 
     # Quando já temos pipe canônica forte para o objetivo, não pausar por clarificação genérica.
-    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"} and steps and _clarifs:
+    if default_pipeline_name in _atelier_canonical and steps and _clarifs:
         log("clarificações ignoradas: pipe canônica forte disponível")
         _clarifs = []
 
@@ -1116,6 +1223,7 @@ def reflect(
     remaining_steps: list[dict[str, Any]],
     goal: str,
     cfg: dict[str, Any],
+    execution_context: dict[str, Any] | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Loop ReAct: decide o que fazer apos cada step.
@@ -1129,6 +1237,11 @@ def reflect(
         f"{json.dumps(remaining_steps, ensure_ascii=False, indent=2)}\n\n"
         "Decida: continuar, injetar novos steps, perguntar ao usuario, ou finalizar."
     )
+    if execution_context:
+        user_msg += (
+            "\n\n## Contexto de execução acumulado\n"
+            + json.dumps(execution_context, ensure_ascii=False, indent=2)
+        )
     try:
         raw = _call_llm([
             {"role": "system", "content": _REFLECT_SYSTEM},
@@ -1232,33 +1345,52 @@ def resume_plan(
     if pipeline_options and not sources and context_note:
         selected = _resolve_pipeline_choice(context_note, pipeline_options)
         if not selected:
-            options_text = "\n".join(f"{i}. {name}" for i, name in enumerate(pipeline_options, start=1))
-            question = (
-                "Escolha a pipe para continuar. Responda com `usar pipe <nome>` ou `opção <número>`:\n"
-                + options_text
-            )
-            updated = update_plan_state(plan_id, persona, "standby", pending_reason=question, sources_received=sources)
-            import yaml
-            plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
-            updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
-            updated_data["pending_reason"] = question
-            plan_file.write_text(
-                yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
-                encoding="utf-8",
-            )
-            return updated_data
+            # No Ateliê, texto livre de refinamento deve replanejar automaticamente
+            # usando a pipe canônica sugerida, sem bloquear por seleção manual.
+            if metadata.get("room") == "atelie":
+                selected = str(
+                    metadata.get("selected_pipeline")
+                    or metadata.get("suggested_pipeline")
+                    or metadata.get("default_pipeline_name")
+                    or ""
+                ).strip()
+            else:
+                options_text = "\n".join(f"{i}. {name}" for i, name in enumerate(pipeline_options, start=1))
+                question = (
+                    "Escolha a pipe para continuar. Responda com `usar pipe <nome>` ou `opção <número>`:\n"
+                    + options_text
+                )
+                updated = update_plan_state(plan_id, persona, "standby", pending_reason=question, sources_received=sources)
+                import yaml
+                plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+                updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+                updated_data["pending_reason"] = question
+                plan_file.write_text(
+                    yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8",
+                )
+                return updated_data
 
-        selected_steps = _build_steps_for_named_pipeline(selected, str(plan.get("goal") or ""), persona)
+        _base_goal = str(plan.get("goal") or "")
+        _goal_for_steps = _base_goal
+        if metadata.get("room") == "atelie" and context_note:
+            _goal_for_steps = (_base_goal + "\n\nDiretrizes adicionais do usuário: " + context_note).strip()
+
+        selected_steps = _build_steps_for_named_pipeline(selected, _goal_for_steps, persona)
         if selected_steps:
             updated = update_plan_state(plan_id, persona, "resuming", sources_received=sources)
             import yaml
             plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
             updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+            if _goal_for_steps != _base_goal:
+                updated_data["goal"] = _goal_for_steps
             updated_data["steps"] = selected_steps
             updated_data["state"] = "resuming"
             updated_data["sources_received"] = sources
             updated_data["pending_reason"] = ""
             updated_data.setdefault("metadata", {})["selected_pipeline"] = selected
+            if context_note:
+                updated_data.setdefault("metadata", {})["last_resume_note"] = context_note
             updated_data.setdefault("metadata", {})["pipeline_options"] = []
             plan_file.write_text(
                 yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
@@ -1274,7 +1406,43 @@ def resume_plan(
         and str((s or {}).get("source", "")).strip()
     ]
 
-    # Retomada textual (ex.: "tenta novamente") não deve reescrever a fila de steps.
+    # Retomada textual no Ateliê: aplica refinamento no objetivo e recompõe a pipe criativa
+    # para incorporar as novas instruções do usuário (categorias, buscas extras, etc.).
+    if not real_sources and metadata.get("room") == "atelie" and context_note:
+        selected = str(metadata.get("selected_pipeline") or metadata.get("suggested_pipeline") or metadata.get("default_pipeline_name") or "atelier_content_generation")
+        base_goal = str(plan.get("goal") or "")
+        refined_goal = (base_goal + "\n\nDiretrizes adicionais do usuário: " + context_note).strip()
+        selected_steps = _build_steps_for_named_pipeline(selected, refined_goal, persona)
+        if not selected_steps and _is_atelier_talk_goal(refined_goal):
+            selected_steps = _build_atelier_talk_steps(refined_goal, persona)
+            selected = "atelier_talk_from_memory"
+        if selected_steps:
+            updated = update_plan_state(
+                plan_id,
+                persona,
+                "resuming",
+                pending_reason="",
+                sources_received=sources,
+            )
+            import yaml
+            plan_file = _root() / "data" / "plans" / persona / f"{plan_id}.yaml"
+            updated_data = yaml.safe_load(plan_file.read_text(encoding="utf-8")) or {}
+            updated_data["goal"] = refined_goal
+            updated_data["steps"] = selected_steps
+            updated_data["state"] = "resuming"
+            updated_data["pending_reason"] = ""
+            updated_data["sources_received"] = sources
+            _meta = updated_data.setdefault("metadata", {})
+            _meta["selected_pipeline"] = selected
+            _meta["last_resume_note"] = context_note
+            plan_file.write_text(
+                yaml.dump(updated_data, Dumper=yaml.SafeDumper, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            log(f"plano retomado no ateliê com refinamento textual: {plan_id}, pipeline={selected}, steps={len(selected_steps)}")
+            return updated_data
+
+    # Retomada textual (ex.: "tenta novamente") fora do fluxo acima não deve reescrever a fila.
     # Apenas limpa pending_reason e volta para resuming, preservando o plano atual.
     if not real_sources:
         updated = update_plan_state(

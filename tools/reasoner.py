@@ -441,9 +441,23 @@ def reason(
             }
 
         else:
-            # Verifica se o LLM respondeu em formato alternativo (ex: {"answer": "...", "text": "..."})
+            # Verifica se o LLM respondeu em formato alternativo (ex: {"answer": "...", "text": "..."}).
+            # Evita aceitar pseudo-respostas curtas do tipo "precisa buscar mais informações".
             _alt_text = (decision.get("text") or decision.get("answer") or decision.get("response") or "").strip()
-            if _alt_text and len(_alt_text) > 30:
+            _alt_low = _alt_text.lower()
+            _weak_markers = [
+                "precisa buscar",
+                "buscar mais",
+                "mais informações",
+                "mais informacoes",
+                "não é possível responder",
+                "nao e possivel responder",
+                "contexto insuficiente",
+                "não há contexto suficiente",
+                "nao ha contexto suficiente",
+            ]
+            _looks_weak = any(m in _alt_low for m in _weak_markers)
+            if _alt_text and len(_alt_text) > 80 and not _looks_weak:
                 log(f"Campo alternativo aceito como resposta ({len(_alt_text)} chars)")
                 step_record["answer_length"] = len(_alt_text)
                 steps.append(step_record)

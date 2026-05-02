@@ -616,6 +616,9 @@ def execute_plan(
         "downloaded_file": item_state.get("downloaded_file", ""),
         "source_type": item_state.get("source_type", ""),
         "md_file": item_state.get("md_file", ""),
+        "memory_profile_text": "",
+        "memory_categories": [],
+        "reasoner_answer": "",
     }
 
     steps_results: list[dict[str, Any]] = []
@@ -1158,6 +1161,36 @@ def execute_meta_plan(
                     all_steps[step_idx]["downloaded_file"] = _dl_file
 
         _enrich_meta_context(context, tool_name, result, cfg)
+
+        # Expõe artefatos por chave `produces` para templates de steps seguintes.
+        # Ex.: step `produces=selected_categories` permite usar {selected_categories} depois.
+        _produces_key = str(step_def.get("produces", "")).strip()
+        if _produces_key:
+            _produced_value: Any = ""
+            if tool_name == "reasoner":
+                _produced_value = result.get("answer", "")
+            elif tool_name == "memory_profile":
+                _produced_value = result.get("profile_text", "")
+            elif tool_name == "content_classifier":
+                _produced_value = json.dumps(
+                    {
+                        "content_type": result.get("content_type", ""),
+                        "use_interpreter": result.get("use_interpreter", True),
+                        "reasoning": result.get("reasoning", ""),
+                    },
+                    ensure_ascii=False,
+                )
+            elif tool_name == "debate_builder":
+                _produced_value = result.get("text") or result.get("summary") or ""
+            else:
+                _produced_value = result.get("output") or result.get("file") or result.get("status", "")
+
+            if isinstance(_produced_value, str):
+                if _produced_value.strip():
+                    context[_produces_key] = _produced_value
+            elif _produced_value:
+                context[_produces_key] = _produced_value
+
         chunks_total += result.get("chunks_inserted", 0)
         steps_completed += 1
         executed_count += 1
@@ -1221,8 +1254,29 @@ def execute_meta_plan(
 
         # --- Reflect loop ReAct ---
         next_steps = remaining[i + 1:]
+        _reflect_ctx = {
+            "goal": context.get("goal", goal),
+            "memory_profile_text": context.get("memory_profile_text", ""),
+            "memory_categories": context.get("memory_categories", []),
+            "reasoner_answer_preview": str(context.get("reasoner_answer", ""))[:900],
+            "produced_keys": sorted([
+                str(k)
+                for k, v in context.items()
+                if isinstance(k, str)
+                and k not in {"persona", "plan_id", "goal", "reasoner_sources", "memory_profile_text", "memory_categories", "reasoner_answer"}
+                and isinstance(v, str)
+                and v.strip()
+            ])[:20],
+        }
         try:
-            reflect_out = reflect(result, next_steps, goal, mp_cfg, progress_cb=progress_cb)
+            reflect_out = reflect(
+                result,
+                next_steps,
+                goal,
+                mp_cfg,
+                execution_context=_reflect_ctx,
+                progress_cb=progress_cb,
+            )
         except Exception as exc:
             log(f"reflect falhou ({exc}), continuando")
             reflect_out = {"action": "continue", "reasoning": str(exc), "new_steps": [], "question": ""}
