@@ -506,6 +506,16 @@ def _is_atelier_generation_goal(goal: str) -> bool:
         "resumo", "esboço", "esboco", "texto", "apresentação", "apresentacao",
         "plano de aula", "plano semanal", "plano de estudos",
         "gerar", "criar", "escrever", "refinar", "melhorar",
+        "mudar", "mude", "ajustar", "ajuste", "inclua", "incluir", "acrescente", "continuar", "continue",
+    ])
+
+
+def _is_atelier_refinement_goal(goal: str) -> bool:
+    g = (goal or "").lower()
+    return any(k in g for k in [
+        "mudar", "mude", "mais direto", "direto", "ajustar", "ajuste", "refinar", "refine",
+        "melhorar", "melhore", "inclua", "incluir", "acrescente", "fale também", "fala também",
+        "fale tambem", "fala tambem", "expanda", "encurte", "reescreva", "reescrever", "continue",
     ])
 
 
@@ -569,6 +579,47 @@ def _build_atelier_default_steps(goal: str, persona: str) -> list[dict[str, Any]
             "tool": "reasoner",
             "description": "Produz conteúdo baseado na memória da persona e no briefing",
             "cli_args": {"persona": persona, "question": goal},
+            "produces": "content_draft",
+            "depends_on": [0],
+            "status": "pending",
+        },
+    ]
+
+
+def _build_atelier_refinement_steps(goal: str, persona: str, draft_text: str = "") -> list[dict[str, Any]]:
+    _draft = (draft_text or "").strip()
+    if len(_draft) > 8000:
+        _draft = _draft[:8000] + "\n\n...[rascunho truncado para planejamento]"
+    if not _draft:
+        _draft = "(rascunho atual indisponível)"
+    return [
+        {
+            "step": 0,
+            "title": "Registrar direção de refinamento",
+            "tool": "context_note",
+            "description": "Registra a instrução de edição solicitada pelo usuário",
+            "cli_args": {"text": goal},
+            "produces": "context_note",
+            "depends_on": [],
+            "status": "pending",
+        },
+        {
+            "step": 1,
+            "title": "Reescrever rascunho atual com as novas diretrizes",
+            "tool": "reasoner",
+            "description": "Edita o markdown existente mantendo o conteúdo válido e aplicando os ajustes pedidos",
+            "cli_args": {
+                "persona": persona,
+                "question": (
+                    "Você está no Atelier em modo de refinamento contínuo. "
+                    "Reescreva o rascunho completo em markdown incorporando as novas diretrizes do usuário. "
+                    "Entregue a nova versão inteira (não só trecho). Preserve o que já está bom e ajuste apenas o necessário. "
+                    "\n\nRascunho atual:\n"
+                    + _draft
+                    + "\n\nDiretrizes novas do usuário:\n"
+                    + goal
+                ),
+            },
             "produces": "content_draft",
             "depends_on": [0],
             "status": "pending",
@@ -746,7 +797,9 @@ def _build_steps_for_named_pipeline(pipeline_name: str, goal: str, persona: str)
         return _build_atelier_lesson_plan_steps(goal, persona)
     if pipeline_name == "atelier_memory_overview":
         return _build_atelier_memory_overview_steps(goal, persona)
-    if pipeline_name in {"atelier_content_generation", "atelier_content_refinement"}:
+    if pipeline_name == "atelier_content_refinement":
+        return _build_atelier_refinement_steps(goal, persona)
+    if pipeline_name == "atelier_content_generation":
         return _build_atelier_default_steps(goal, persona)
     return []
 
@@ -755,7 +808,9 @@ def _pipeline_options_for_room(room: str, goal: str) -> list[dict[str, str]]:
     """Return likely pipeline options for human selection when planner is uncertain."""
     options: list[str]
     if room == "atelie":
-        if _is_atelier_lesson_plan_goal(goal):
+        if _is_atelier_refinement_goal(goal):
+            options = ["atelier_content_refinement", "atelier_content_generation", "atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"]
+        elif _is_atelier_lesson_plan_goal(goal):
             options = ["atelier_lesson_plan_from_memory", "atelier_talk_from_memory", "atelier_content_generation", "atelier_memory_overview"]
         elif _is_atelier_talk_goal(goal):
             options = ["atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_content_generation", "atelier_memory_overview"]
@@ -807,7 +862,7 @@ def _estimate_planning_confidence(
     clarifications_needed: list[str],
 ) -> tuple[str, str]:
     """Estimate confidence for routing/plan quality using deterministic rules."""
-    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"} and len(steps) >= 2:
+    if default_pipeline_name in {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview", "atelier_content_refinement"} and len(steps) >= 2:
         return "high", "canonical_pipeline_match"
 
     if not steps:
@@ -1019,6 +1074,21 @@ def initial_plan(
         context_block = json.dumps(context, ensure_ascii=False, indent=2)
         log("pipe-base de panorama geral de memória aplicada")
 
+    # Guard rail: no Ateliê, para refinamento contínuo do markdown atual,
+    # usa o rascunho ativo como contexto de edição.
+    elif room == "atelie" and _is_atelier_refinement_goal(goal) and str(context.get("atelier_draft_excerpt", "")).strip():
+        _draft = str(context.get("atelier_draft_excerpt", ""))
+        default_steps = _build_atelier_refinement_steps(goal, persona, draft_text=_draft)
+        default_pipeline_name = "atelier_content_refinement"
+        context = dict(context)
+        context["default_pipeline"] = default_steps
+        context["default_pipeline_name"] = default_pipeline_name
+        context["default_pipeline_reason"] = (
+            "Pedido de refinamento no Ateliê com rascunho ativo; usar pipe-base de edição contínua."
+        )
+        context_block = json.dumps(context, ensure_ascii=False, indent=2)
+        log("pipe-base de refinamento contínuo no ateliê aplicada")
+
     # Guard rail: no Ateliê, para palestras/aulas baseadas em memória,
     # aplica pipe específica com perfil + síntese em tom da persona.
     elif room == "atelie" and _is_atelier_talk_goal(goal):
@@ -1136,7 +1206,7 @@ def initial_plan(
                 if urls: s.setdefault("cli_args", {})["url"] = urls[0]
                 log(f"injeção manual de fonte no step {t}")
 
-    _atelier_canonical = {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview"}
+    _atelier_canonical = {"atelier_talk_from_memory", "atelier_lesson_plan_from_memory", "atelier_memory_overview", "atelier_content_refinement"}
     if default_steps:
         if default_pipeline_name in _atelier_canonical:
             # No Ateliê canônico, preserva a pipe detalhada definida pelo sistema.

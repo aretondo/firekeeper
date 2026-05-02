@@ -1300,6 +1300,22 @@ def _atelier_plan_md_path(plan_id: str, persona: str) -> Path:
     return d / f"{plan_id}.md"
 
 
+def _load_atelier_draft_excerpt(plan_id: str, persona: str, max_chars: int = 12000) -> str:
+    if not plan_id or not persona:
+        return ""
+    p = _atelier_plan_md_path(plan_id, persona)
+    if not p.exists() or not p.is_file():
+        return ""
+    try:
+        txt = p.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    txt = (txt or "").strip()
+    if len(txt) <= max_chars:
+        return txt
+    return txt[-max_chars:]
+
+
 def _ensure_atelier_plan_md(plan_id: str, persona: str, goal: str = "") -> Path:
     p = _atelier_plan_md_path(plan_id, persona)
     if p.exists():
@@ -2581,6 +2597,19 @@ if not user_input:
 chat_add("user", user_input)
 active_persona = st.session_state.active_persona
 
+if st.session_state.get("active_room", "sala_de_aula") == "atelie":
+    _pid_user_md = st.session_state.get("active_plan_id")
+    _plan_user_md = st.session_state.get("open_plans", {}).get(_pid_user_md, {}) if _pid_user_md else {}
+    if _pid_user_md and _plan_user_md:
+        _persona_user_md = _plan_user_md.get("persona") or active_persona
+        _append_atelier_md(
+            _pid_user_md,
+            _persona_user_md,
+            "user",
+            user_input,
+            goal=_plan_user_md.get("goal", ""),
+        )
+
 # Se há ação pendente, testa confirm/reject primeiro
 if st.session_state.pending_action:
     lower = user_input.strip().lower()
@@ -2730,7 +2759,7 @@ _url_sources = [s for s in intent.get("detected_sources", []) if s != "__local_f
 _has_real_sources = bool(url) or bool(_url_sources)
 
 _looks_creative_request = bool(re.search(
-    r"\b(palestra|aula|roteiro|script|escreva|crie|criar|texto|topicos|t[oó]picos|resumo|resuma)\b",
+    r"\b(palestra|aula|roteiro|script|escreva|crie|criar|texto|topicos|t[oó]picos|resumo|resuma|muda|mude|ajusta|ajuste|inclua|incluir|acrescente|refina|refine|melhore|continue)\b",
     user_input,
     flags=re.IGNORECASE,
 ))
@@ -2750,6 +2779,21 @@ if _active_room == "atelie":
         if not intent.get("goal"):
             intent["goal"] = user_input
         constraints = intent.get("constraints", []) or []
+        if "atelier_creation_from_memory" not in constraints:
+            constraints.append("atelier_creation_from_memory")
+        intent["constraints"] = constraints
+
+    # Com plano ativo no Atelier, qualquer pedido textual vira refinamento contínuo
+    # para manter edição indefinida do markdown atual.
+    _active_pid_ctx = st.session_state.get("active_plan_id")
+    _has_active_plan_ctx = bool(_active_pid_ctx and _active_pid_ctx in st.session_state.get("open_plans", {}))
+    if action == "ask" and _has_active_plan_ctx and not bool(url):
+        intent["requires_plan"] = True
+        if not intent.get("goal"):
+            intent["goal"] = user_input
+        constraints = intent.get("constraints", []) or []
+        if "atelier_continuous_refinement" not in constraints:
+            constraints.append("atelier_continuous_refinement")
         if "atelier_creation_from_memory" not in constraints:
             constraints.append("atelier_creation_from_memory")
         intent["constraints"] = constraints
@@ -2935,6 +2979,17 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         "debate_reply_depth": st.session_state.get("debate_reply_depth", 1),
         "debate_questions_text": st.session_state.get("debate_questions_text", ""),
     }
+    if _active_room == "atelie":
+        _active_pid_ctx = st.session_state.get("active_plan_id")
+        _active_plan_ctx = st.session_state.get("open_plans", {}).get(_active_pid_ctx, {}) if _active_pid_ctx else {}
+        _active_persona_ctx = _active_plan_ctx.get("persona") or _plan_persona
+        _draft_excerpt = _load_atelier_draft_excerpt(_active_pid_ctx, _active_persona_ctx) if _active_pid_ctx else ""
+        _context_for_plan.update({
+            "atelier_active_plan_id": _active_pid_ctx or "",
+            "atelier_active_plan_goal": _active_plan_ctx.get("goal", ""),
+            "atelier_active_md_path": str(_atelier_plan_md_path(_active_pid_ctx, _active_persona_ctx)) if _active_pid_ctx else "",
+            "atelier_draft_excerpt": _draft_excerpt,
+        })
     with st.spinner("🧠 Planejando..."):
         _plan_result = run_tool(
             str(TOOLS_DIR / "meta_planner.py"),
