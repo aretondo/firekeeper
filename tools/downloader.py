@@ -301,81 +301,86 @@ def validate_persona(persona: str, cfg: DownloaderConfig) -> bool:
     return persona_dir.exists()
 
 
-def process_batch(batch_id: str, persona: str, cfg: DownloaderConfig) -> Dict:
+def process_batch(batch_id: str, persona: str, cfg: DownloaderConfig, target_index: Optional[int] = None) -> Dict:
     """
-    Processa items pendentes de um batch.
-    
-    Returns:
-        {
-            "status": "done",
-            "batch_id": "...",
-            "batch_processing": "completed" | "processing",
-            "items_processed": N,
-            "total_items": N,
-            "processed_items": [
-                {
-                    "index": 0,
-                    "title": "...",
-                    "file": "...",
-                    "duration": 1234.5,
-                    "status": "done" | "error",
-                    "error_message": null | "..."
-                },
-                ...
-            ]
-        }
-    
-    Raises:
-        Exception se batch não existir
+    Processa items de um batch. Se target_index for fornecido, foca nele.
+    Caso contrário, processa o primeiro pendente.
     """
     try:
         batch = load_batch(batch_id, persona, cfg)
-        pending_items = get_pending_items(batch_id, persona, cfg)
         
+        if target_index is not None:
+            # Localizar o item específico
+            items = [it for it in batch["items"] if it.get("index") == target_index]
+            if not items:
+                raise Exception(f"Item com index {target_index} não encontrado no batch {batch_id}")
+            item = items[0]
+            # Se o item já estiver pronto, retornamos sucesso sem baixar de novo
+            if item.get("status") == "done":
+                batch_status = get_batch_status(batch_id, persona, cfg)
+                return {
+                    "status": "done",
+                    "batch_id": batch_id,
+                    "batch_processing": "completed" if batch_status["pending_count"] == 0 else "processing",
+                    "file": item.get("downloaded_file"),
+                    "item_index": target_index,
+                    "total_items": batch_status["total_items"]
+                }
+        else:
+            pending_items = get_pending_items(batch_id, persona, cfg)
+            if not pending_items:
+                batch_status = get_batch_status(batch_id, persona, cfg)
+                return {
+                    "status": "done",
+                    "batch_id": batch_id,
+                    "batch_processing": "completed",
+                    "items_processed": 0,
+                    "total_items": batch_status["total_items"],
+                    "processed_items": []
+                }
+            item = pending_items[0]
+
         processed_items = []
         items_processed_count = 0
         error_count = 0
         
-        for item in pending_items:
-            item_index = item["index"]
-            title = item["title"]
-            url = item["url"]
-            slug = item["slug"]
-            
-            try:
-                # Preparar caminho do arquivo
-                batch_dir = cfg.raw_data_dir / persona / batch_id
-                output_path = batch_dir / slug
-                mp3_file = output_path.with_suffix(".mp3")
+        item_index = item["index"]
+        title = item["title"]
+        url = item["url"]
+        slug = item["slug"]
+        try:
+            # Preparar caminho do arquivo
+            batch_dir = cfg.raw_data_dir / persona / batch_id
+            output_path = batch_dir / slug
+            mp3_file = output_path.with_suffix(".mp3")
 
-                # Retomada resiliente: se o MP3 já existe, não baixa novamente.
-                if mp3_file.exists():
-                    try:
-                        mp3_relative = str(mp3_file.relative_to(Path.cwd()))
-                    except ValueError:
-                        mp3_relative = str(mp3_file)
+            # Retomada resiliente: se o MP3 já existe, não baixa novamente.
+            if mp3_file.exists():
+                try:
+                    mp3_relative = str(mp3_file.relative_to(Path.cwd()))
+                except ValueError:
+                    mp3_relative = str(mp3_file)
 
-                    update_item_status(
-                        batch_id,
-                        persona,
-                        item_index,
-                        "done",
-                        downloaded_file=mp3_relative,
-                        cfg=cfg
-                    )
+                update_item_status(
+                    batch_id,
+                    persona,
+                    item_index,
+                    "done",
+                    downloaded_file=mp3_relative,
+                    cfg=cfg
+                )
 
-                    processed_items.append({
-                        "index": item_index,
-                        "title": title,
-                        "file": mp3_relative,
-                        "duration": None,
-                        "status": "done",
-                        "error_message": None,
-                    })
+                processed_items.append({
+                    "index": item_index,
+                    "title": title,
+                    "file": mp3_relative,
+                    "duration": None,
+                    "status": "done",
+                    "error_message": None,
+                })
 
-                    items_processed_count += 1
-                    continue
-                
+                items_processed_count += 1
+            else:
                 # Fazer download
                 duration, title_from_file = download_audio(url, output_path)
                 
@@ -409,32 +414,32 @@ def process_batch(batch_id: str, persona: str, cfg: DownloaderConfig) -> Dict:
                 })
                 
                 items_processed_count += 1
-                
-            except Exception as e:
-                error_msg = str(e)
-                error_count += 1
-                
-                # Atualizar status como erro
-                try:
-                    update_item_status(
-                        batch_id,
-                        persona,
-                        item_index,
-                        "error",
-                        error=error_msg,
-                        cfg=cfg
-                    )
-                except Exception:
-                    pass
-                
-                processed_items.append({
-                    "index": item_index,
-                    "title": title,
-                    "file": None,
-                    "duration": None,
-                    "status": "error",
-                    "error_message": error_msg,
-                })
+            
+        except Exception as e:
+            error_msg = str(e)
+            error_count += 1
+            
+            # Atualizar status como erro
+            try:
+                update_item_status(
+                    batch_id,
+                    persona,
+                    item_index,
+                    "error",
+                    error=error_msg,
+                    cfg=cfg
+                )
+            except Exception:
+                pass
+            
+            processed_items.append({
+                "index": item_index,
+                "title": title,
+                "file": None,
+                "duration": None,
+                "status": "error",
+                "error_message": error_msg,
+            })
         
         # Verificar status final do batch
         batch_status = get_batch_status(batch_id, persona, cfg)
@@ -493,6 +498,17 @@ Exemplos:
         type=str,
         required=True,
         help="Nome da persona de destino",
+    )
+    parser.add_argument(
+        "--batch-id",
+        type=str,
+        help="Alias para --resume (ID do batch)",
+    )
+    parser.add_argument(
+        "--item-index",
+        type=int,
+        default=None,
+        help="Índice específico do item para processar (opcional)",
     )
     parser.add_argument(
         "--limit",
@@ -557,18 +573,38 @@ Exemplos:
                 args.persona,
                 url,
                 items,
-                cfg
+                cfg,
+                batch_id=args.batch_id or args.resume
             )
             
-            # Processar batch
-            result = process_batch(batch_id, args.persona, cfg)
-            
-            emit(result)
+            if url_type == "playlist":
+                # Para playlist, criamos o batch e retornamos IMEDIATAMENTE.
+                # O executor deverá chamar com --resume para baixar cada item.
+                emit({
+                    "status": "done",
+                    "batch_id": batch_id,
+                    "batch_processing": "processing",
+                    "total_items": len(items),
+                    "message": "Batch de playlist criado com sucesso. Inicie o processamento unitário."
+                })
+            else:
+                # Item único: processa agora mesmo.
+                result = process_batch(batch_id, args.persona, cfg)
+                emit(result)
         
-        # Modo 4: --resume <batch_id>
-        elif args.resume:
-            batch_id = args.resume
-            result = process_batch(batch_id, args.persona, cfg)
+        # Modo 4: --resume ou --batch-id
+        elif args.resume or args.batch_id:
+            batch_id = args.resume or args.batch_id
+            
+            # Se item_index foi fornecido, podemos passar para o process_batch futuramente
+            # ou simplesmente deixar o process_batch (que agora pega o primeiro pendente)
+            # funcionar, já que o executor vai chamar um por um.
+            # Por segurança, vamos garantir que o process_batch use o index se disponível.
+            if args.item_index is not None:
+                # Modificamos a chamada para aceitar o index
+                result = process_batch(batch_id, args.persona, cfg, target_index=args.item_index)
+            else:
+                result = process_batch(batch_id, args.persona, cfg)
             emit(result)
         
         else:

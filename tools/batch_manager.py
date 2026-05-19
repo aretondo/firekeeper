@@ -210,7 +210,8 @@ def create_batch(
     persona: str,
     source_url: str,
     items: List[Dict],
-    cfg: Optional[AppConfig] = None
+    cfg: Optional[AppConfig] = None,
+    batch_id: Optional[str] = None
 ) -> str:
     """
     Cria novo batch manifest.
@@ -220,6 +221,7 @@ def create_batch(
         source_url: URL original
         items: lista de {'title', 'url', 'slug'}
         cfg: AppConfig
+        batch_id: ID customizado do batch (opcional, gera um se omitido)
     
     Returns:
         batch_id
@@ -227,7 +229,8 @@ def create_batch(
     if cfg is None:
         cfg = AppConfig()
     
-    batch_id = generate_batch_id()
+    if batch_id is None:
+        batch_id = generate_batch_id()
     batch_dir = cfg.batches_dir / persona
     batch_dir.mkdir(parents=True, exist_ok=True)
     

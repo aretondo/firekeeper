@@ -140,4 +140,44 @@ Ao responder:
     C:\repository\firekeeper\data\markdown\romano\item_3.md
     C:\repository\firekeeper\data\markdown\romano\item_4.md
 
+<!-- memory_id:91440eabd783 -->
+### 2026-05-01 | treinamento
+- fonte: https://api-v2.soundcloud.com/tracks/2309521835
+- categorias: espiritismo, evangelho, jesus, humildade, responsabilidade, evolução
+- descricao: Palestrante discute o Evangelho e a importância da humildade, responsabilidade e evolução para alcançar a paz e a perfeição.
+- reflexao: O treino ampliou o repertório de item_5
+- referencias: C:\repository\firekeeper\data\markdown\romano\item_5.md
+
+<!-- memory_id:19e4a2973456 -->
+### 2026-05-01 | treinamento
+- fonte: https://api-v2.soundcloud.com/tracks/2309134742
+- categorias: espiritismo, evangelho, cristo_consolador, redenção, esperanca, dor
+- descricao: Palestrante discute a importância da fé e da esperança na vida espiritual, destacando a consolação que Jesus oferece aos que sofrem e a necessidade de reconhecer a presença de Deus em nossas vidas.
+- reflexao: O treino ampliou o repertório de item_6
+- referencias: C:\repository\firekeeper\data\markdown\romano\item_6.md
+
+<!-- memory_id:69e42820041c -->
+### 2026-05-01 | treinamento
+- fonte: https://api-v2.soundcloud.com/tracks/2308489148
+- categorias: espiritismo, evangelho_vivo, transformacao_digital, saude_digital, prouni, politicas_publicas
+- descricao: Palestrante discute a importância do Espiritismo e do Evangelho Vivo na vida dos indivíduos, enfatizando a necessidade de renunciar às paixões e desejos egoístas para alcançar a perfeição e a união com Deus.
+- reflexao: O treino ampliou o repertório de item_7
+- referencias: C:\repository\firekeeper\data\markdown\romano\item_7.md
+
+<!-- memory_id:09b9905b6a3a -->
+### 2026-05-01 | treinamento
+- fonte: https://api-v2.soundcloud.com/tracks/2307741980
+- categorias: espiritismo, reencarnacao, mediunidade, doutrina_espirita, imortalidade_da_alma, leis_divinas
+- descricao: Palestrante discute a doutrina espiritista, reencarnação e mediunidade, enfatizando a importância de entender o ser espiritual e as leis divinas para viver uma vida coerente com essas verdades.
+- reflexao: O treino ampliou o repertório de item_8
+- referencias: C:\repository\firekeeper\data\markdown\romano\item_8.md
+
+<!-- memory_id:41324ef6e5ab -->
+### 2026-05-11 | treinamento
+- fonte: https://soundcloud.com/reflexoes/234-reuniao-06-05-2026
+- categorias: mediunidade_educativa, passe, fluidoterapia, doutrina_espírita, fraternidade, desenvolvimento_espiritual
+- descricao: O palestrante aborda a mediunidade educativa, definindo-a como a educação do Espírito, e foca no tema do passe, que é apresentado como fluido terapia. Ele enfatiza que o passe não é um estudo aprofundado, mas uma reflexão sobre temas já conhecidos, destacando a importância do médium desenvolver o acolhimento e a sensibilidade para a dor alheia, preparando-o para a doação fluídica. Por fim, o tema será complementado com a discussão sobre o passe no mundo espiritual e a mediunidade curativa.
+- reflexao: O treino ampliou o repertório de 234 - reunião 06.05.2026
+- referencias: C:\repository\firekeeper\data\markdown\romano\234_reuniao_06052026.md
+
 

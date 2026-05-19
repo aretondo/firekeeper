@@ -177,6 +177,11 @@ REGRAS CRÍTICAS PARA BUSCAS:
 - Varie as queries a cada iteração: explore aspectos diferentes (nome, cargo, área de atuação, etc.)
 - NUNCA repita exatamente a mesma query duas vezes
 
+DICAS PARA PERGUNTAS SOBRE "ÚLTIMA COISA", "MAIS RECENTE" OU "DATA":
+- Olhe atentamente para os títulos das fontes (Ex: '234_reuniao_06052026.mp3' indica data 06/05/2026)
+- Compare as datas de todas as fontes encontradas para identificar qual é a mais recente
+- Se a primeira busca não trouxer datas claras, faça uma segunda busca variando os termos
+
 Formatos aceitos:
   Para buscar mais contexto:
     {"action": "search", "query": "termos diretos da pergunta", "reasoning": "por que preciso disso"}
@@ -184,7 +189,8 @@ Formatos aceitos:
     {"action": "answer", "text": "resposta completa e bem fundamentada"}
 
 Se após múltiplas buscas ainda não houver contexto suficiente, responda com
-o que você sabe + indique o que não foi encontrado na memória."""
+o que você sabe + indique o que não foi encontrado na memória.
+FECHE SEMPRE O OBJETO JSON COM '}'."""
 
 
 _REACT_USER_TEMPLATE = """\
@@ -217,7 +223,11 @@ def _call_llm(messages: list[dict[str, str]], cfg: dict[str, Any]) -> str:
         resp = ollama_sdk.chat(
             model=cfg["ollama_model"],
             messages=messages,
-            options={"temperature": 0.3},
+            options={
+                "temperature": 0.3,
+                "num_predict": 4096,
+                "num_ctx": 32768,
+            },
         )
         return resp["message"]["content"].strip()
     except Exception as exc:
@@ -248,7 +258,17 @@ def _parse_llm_json(raw: str) -> dict[str, Any]:
                     break
     try:
         return json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError) as exc:
+        log(f"Erro ao parsear JSON: {exc} | Texto: {text[:100]}...")
+        # Tenta um reparo simples se estiver apenas faltando o fechamento
+        if text.startswith("{") and not text.endswith("}"):
+            try:
+                return json.loads(text + '"}')
+            except Exception:
+                try:
+                    return json.loads(text + "}")
+                except Exception:
+                    pass
         return {}
 
 

@@ -908,6 +908,13 @@ def execute_meta_plan(
 
         cli_args = _substitute_template_vars(raw_args, context)
         _hydrate_context_for_step(context, tool_name, cli_args, persona, cfg, all_steps)
+
+        # Injeção automática de batch_id do plano para o downloader (sincronização de IDs)
+        if tool_name == "downloader" and not cli_args.get("batch_id") and not cli_args.get("resume"):
+            if plan_id:
+                cli_args["batch_id"] = plan_id
+                log(f"  sincronizando batch_id com plan_id: {plan_id}")
+
         cli_args = _substitute_template_vars(raw_args, context)
 
         # Detecta placeholders não resolvidos (ex: file="<caminho_do_arquivo.mp3>")
@@ -1162,7 +1169,7 @@ def execute_meta_plan(
             execution_entry={
                 "event": f"step_{tool_name}",
                 "status": step_status,
-                "output": str(result)[:300],
+                "output": str(result)[:2000],
             },
         )
         if 0 <= step_idx < len(all_steps):
@@ -1197,8 +1204,20 @@ def execute_meta_plan(
                 )
             elif tool_name == "debate_builder":
                 _produced_value = result.get("text") or result.get("summary") or ""
+            elif tool_name == "downloader":
+                _produced_value = _resolve_downloaded_file_from_result(result, cfg, persona)
+            elif tool_name == "transcriber":
+                _produced_value = result.get("raw_file") or result.get("file") or ""
             else:
                 _produced_value = result.get("output") or result.get("file") or result.get("status", "")
+
+            # Evita que status genérico ("done", "error") sobrescreva um valor especializado já presente no contexto
+            if _produces_key in context and _produced_value in {"done", "error", "skipped"}:
+                # Se já temos um path e o novo valor é só status, mantém o path
+                _current = str(context.get(_produces_key, "")).strip()
+                if _current and ("/" in _current or "\\" in _current or "." in _current):
+                    log(f"  mantendo valor especializado em context['{_produces_key}'] (não sobrescrevendo com '{_produced_value}')")
+                    _produced_value = _current
 
             if isinstance(_produced_value, str):
                 if _produced_value.strip():

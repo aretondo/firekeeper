@@ -63,7 +63,7 @@ _PIPELINE_HINT: dict[str, list[str]] = {
     "audio_file":           get_pipeline_hint("audio_file"),
     "video_file":           get_pipeline_hint("video_file"),
     "text_file":            get_pipeline_hint("text_file"),
-    "image":                ["vision_extractor", "formatter", "ingestor"],
+    "image":                get_pipeline_hint("image"),
     "archive":              ["extract_zip", "__reclassify__"],
     "youtube":              get_pipeline_hint("youtube"),
     "soundcloud":           get_pipeline_hint("soundcloud"),
