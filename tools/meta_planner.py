@@ -1183,15 +1183,32 @@ def initial_plan(
     )
 
     log(f"planejando: '{goal[:80]}' (persona={persona})")
-    try:
-        raw = _call_llm([
-            {"role": "system", "content": _PLAN_SYSTEM},
-            {"role": "user", "content": user_msg},
-        ], cfg, MAX_TOKENS_PLAN)
-        parsed = _extract_json(raw)
-        if not parsed:
-            log(f"JSON invalido do LLM (initial_plan). Raw response:\n{raw[:2000]}")
-            raise ValueError("LLM nao retornou JSON valido")
+    _use_reasoning = "gemma" in str(cfg.get("ollama_planner_model", "")).lower() or "gemma" in str(cfg.get("ollama_model", "")).lower()
+    _reasoning_success = False
+    
+    if _use_reasoning:
+        try:
+            from reasoning_planner import multi_round_plan
+            parsed = multi_round_plan(
+                goal=goal, persona=persona, context=context,
+                catalog=catalog, pipeline_collection=PIPELINE_COLLECTION,
+                cfg=cfg, progress_cb=lambda msg: log(msg)
+            )
+            _reasoning_success = True
+        except Exception as exc:
+            log(f"reasoning_planner falhou ({exc}), caindo no planner simples")
+            _reasoning_success = False
+
+    if not _reasoning_success:
+        try:
+            raw = _call_llm([
+                {"role": "system", "content": _PLAN_SYSTEM},
+                {"role": "user", "content": user_msg},
+            ], cfg, MAX_TOKENS_PLAN)
+            parsed = _extract_json(raw)
+            if not parsed:
+                log(f"JSON invalido do LLM (initial_plan). Raw response:\n{raw[:2000]}")
+                raise ValueError("LLM nao retornou JSON valido")
     except Exception as exc:
         log(f"LLM falhou ({exc}), usando plano minimo")
         parsed = {

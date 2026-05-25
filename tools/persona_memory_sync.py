@@ -232,7 +232,7 @@ def _reindex_persona_file(persona_file: Path, persona: str, cfg: dict[str, Any])
     embeddings = embed_texts(chunks, cfg)
 
     client = chromadb.PersistentClient(path=str(cfg["chromadb_path"]))
-    col = client.get_or_create_collection(name=persona)
+    col = client.get_or_create_collection(name="firekeeper_knowledge")
 
     old_ids = col.get(where={"doc_id": doc_id}, include=[]).get("ids", [])
     if old_ids:

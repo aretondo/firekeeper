@@ -470,7 +470,44 @@ DEFAULT_THEME = "Padrão"
 
 
 def apply_theme(theme_name: str) -> None:
-    """Injeta o CSS do tema selecionado na página."""
+    """Injeta o CSS do tema selecionado na página, incluindo overrides densos (Antigravity-like)."""
+    
+    # CSS global para deixar a interface mais densa e responsiva
+    _TIGHT_CSS = """
+    /* Redução drástica de margins e paddings estilo Antigravity */
+    .block-container {
+        padding-top: 1.5rem !important;
+        padding-bottom: 1.5rem !important;
+        padding-left: 1rem !important;
+        padding-right: 1rem !important;
+    }
+    
+    [data-testid="stChatMessage"] {
+        padding: 0.5rem 1rem !important;
+        border-radius: 8px !important;
+        margin-bottom: 0.5rem !important;
+    }
+    
+    [data-testid="stExpander"] {
+        margin-bottom: 0.5rem !important;
+    }
+    
+    [data-testid="stExpanderDetails"] {
+        padding-top: 0.5rem !important;
+        padding-bottom: 0.5rem !important;
+    }
+    
+    [data-testid="stStatusWidget"] {
+        margin-bottom: 0.5rem !important;
+        padding: 0.5rem !important;
+    }
+    
+    /* Evitar espaçamento exagerado nos markdowns e headers */
+    .stMarkdown p {
+        margin-bottom: 0.5rem !important;
+    }
+    """
+
     css = THEMES.get(theme_name, THEMES[DEFAULT_THEME])["css"]
-    if css:
-        st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
+    final_css = css + _TIGHT_CSS
+    st.markdown(f"<style>{final_css}</style>", unsafe_allow_html=True)

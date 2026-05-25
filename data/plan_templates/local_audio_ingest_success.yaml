@@ -1,0 +1,86 @@
+plan_id: template_local_audio
+goal: "Transcrever e aprender com arquivo de audio local na maquina"
+persona: romano
+state: done
+steps:
+  - step: 0
+    tool: uploader
+    title: "Registrar arquivo local"
+    cli_args:
+      file: "C:/caminho/arquivo.mp3"
+      persona: romano
+      type: auto
+    status: done
+  - step: 1
+    tool: deduplicator
+    title: "Verificar duplicata"
+    cli_args:
+      url: "C:/caminho/arquivo.mp3"
+      persona: romano
+    status: done
+    depends_on: [0]
+  - step: 2
+    tool: transcriber
+    title: "Transcrever áudio"
+    cli_args:
+      input: "{downloaded_file}"
+      persona: romano
+    status: done
+    depends_on: [1]
+  - step: 3
+    tool: content_classifier
+    title: "Classificar conteúdo"
+    cli_args:
+      file: "{raw_file}"
+      persona: romano
+    status: done
+    depends_on: [2]
+  - step: 4
+    tool: formatter
+    title: "Formatar markdown"
+    cli_args:
+      batch_id: "{batch_id}"
+      item_index: "0"
+      persona: romano
+      prompt_hint: "{suggested_formatter_prompt}"
+      raw_file: "{raw_file}"
+    status: done
+    depends_on: [3]
+  - step: 5
+    tool: interpreter
+    title: "Interpretar conteúdo"
+    cli_args:
+      file: "{md_file}"
+      batch_id: "{batch_id}"
+      item_index: "0"
+      persona: romano
+    status: done
+    depends_on: [4]
+  - step: 6
+    tool: persona_memory_sync
+    title: "Atualizar memória"
+    cli_args:
+      persona: romano
+      file: "{md_file}"
+      batch_id: "{batch_id}"
+      item_index: "0"
+    status: done
+    depends_on: [5]
+  - step: 7
+    tool: ingestor
+    title: "Indexar ChromaDB"
+    cli_args:
+      file: "{md_file}"
+      collection: romano
+      batch_id: "{batch_id}"
+    status: done
+    depends_on: [6]
+  - step: 8
+    tool: semantic_validator
+    title: "Validar qualidade"
+    cli_args:
+      file: "{md_file}"
+      collection: romano
+      doc_id: "{doc_id}"
+    status: done
+    depends_on: [7]

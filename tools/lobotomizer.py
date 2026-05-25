@@ -73,15 +73,15 @@ def get_collection(chromadb_path: Path, persona: str):
     chromadb_path.mkdir(parents=True, exist_ok=True)
     try:
         client = chromadb.PersistentClient(path=str(chromadb_path))
-        return client.get_collection(name=persona)
+        return client.get_collection(name="firekeeper_knowledge")
     except Exception as exc:
         emit_error(f"Não foi possível acessar a collection '{persona}': {exc}")
 
 
-def list_docs_in_collection(collection) -> list[dict]:
+def list_docs_in_collection(collection, persona: str) -> list[dict]:
     """Retorna lista de documentos únicos com título, source_url e contagem de chunks."""
     try:
-        result = collection.get(include=["metadatas"])
+        result = collection.get(where={"persona": persona}, include=["metadatas"])
     except Exception as exc:
         emit_error(f"Falha ao listar documentos: {exc}")
 
@@ -103,7 +103,7 @@ def list_docs_in_collection(collection) -> list[dict]:
     return list(seen.values())
 
 
-def find_docs_by_query(collection, query: str, cfg: dict) -> list[dict]:
+def find_docs_by_query(collection, query: str, cfg: dict, persona: str) -> list[dict]:
     """Busca docs semanticamente relacionados à query.
 
     Tenta embedding via Ollama; cai para correspondência textual nos metadados
@@ -117,6 +117,7 @@ def find_docs_by_query(collection, query: str, cfg: dict) -> list[dict]:
             result = collection.query(
                 query_embeddings=[vec],
                 n_results=n,
+                where={"persona": persona},
                 include=["metadatas"],
             )
             metadatas = (result.get("metadatas") or [[]])[0]
@@ -132,7 +133,7 @@ def find_docs_by_query(collection, query: str, cfg: dict) -> list[dict]:
                         "chunks": 0,
                     }
             # Enriquecer com contagem de chunks
-            all_docs = list_docs_in_collection(collection)
+            all_docs = list_docs_in_collection(collection, persona)
             chunk_map = {d["doc_id"]: d["chunks"] for d in all_docs}
             for doc in seen.values():
                 doc["chunks"] = chunk_map.get(doc["doc_id"], 0)
@@ -141,7 +142,7 @@ def find_docs_by_query(collection, query: str, cfg: dict) -> list[dict]:
             log_stderr(f"Busca semântica falhou, usando filtro textual: {exc}")
 
     # Fallback: correspondência textual no título / source_url
-    all_docs = list_docs_in_collection(collection)
+    all_docs = list_docs_in_collection(collection, persona)
     q_lower = query.lower()
     return [
         d for d in all_docs
@@ -160,10 +161,10 @@ def _embed_query(query: str, cfg: dict) -> list[float] | None:
         return None
 
 
-def delete_doc_from_collection(collection, doc_id: str) -> int:
+def delete_doc_from_collection(collection, doc_id: str, persona: str) -> int:
     """Remove todos os chunks de um doc_id. Retorna quantidade de chunks removidos."""
     try:
-        result = collection.get(where={"doc_id": doc_id}, include=[])
+        result = collection.get(where={"$and": [{"doc_id": doc_id}, {"persona": persona}]}, include=[])
         ids = result.get("ids", [])
         if ids:
             collection.delete(ids=ids)
@@ -247,10 +248,10 @@ Exemplos:
     # Encontrar docs a apagar
     if query:
         log_stderr(f"Buscando docs relacionados a '{query}'...")
-        docs = find_docs_by_query(collection, query, cfg)
+        docs = find_docs_by_query(collection, query, cfg, persona)
     else:
         log_stderr("Listando todos os docs da collection...")
-        docs = list_docs_in_collection(collection)
+        docs = list_docs_in_collection(collection, persona)
 
     total_chunks = sum(d["chunks"] for d in docs)
 
@@ -273,7 +274,7 @@ Exemplos:
     markdown_dir = cfg["markdown_dir"]
 
     for doc in docs:
-        n = delete_doc_from_collection(collection, doc["doc_id"])
+        n = delete_doc_from_collection(collection, doc["doc_id"], persona)
         if n > 0:
             delete_markdown_file(markdown_dir, persona, doc["doc_id"])
             deleted_docs += 1

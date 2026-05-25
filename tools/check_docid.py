@@ -23,8 +23,8 @@ COL = "proadi-susi"
 root = Path(__file__).resolve().parent.parent
 idx = root / "data" / "index"
 client = chromadb.PersistentClient(path=str(idx))
-col = client.get_collection(name=COL)
-res = col.get(include=["metadatas"])['metadatas']
+col = client.get_collection(name="firekeeper_knowledge")
+res = col.get(where={"persona": COL}, include=["metadatas"])['metadatas']
 found = None
 for meta in res:
     if isinstance(meta, dict) and meta.get('doc_id') == DOC_ID:

@@ -487,6 +487,33 @@ def llm_parse(
         log_stderr(f"JSON inválido retornado pelo LLM: {exc}")
         return None
     except Exception as exc:
+        if "requires more system memory" in str(exc):
+            log_stderr("OOM detectado! Tentando quantização automática (q4_K_M)...")
+            try:
+                q_model = f"{cfg.ollama_model.replace(':', '-')}-q4_K_M"
+                ollama_sdk.create(
+                    model=q_model,
+                    from_=cfg.ollama_model,
+                    quantize="q4_K_M"
+                )
+                log_stderr(f"Modelo quantizado '{q_model}' criado. Retentando...")
+                # Retenta com o modelo quantizado e contexto reduzido
+                response = ollama_sdk.chat(
+                    model=q_model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_content},
+                    ],
+                    format="json",
+                    options={"temperature": 0, "num_ctx": 2048},
+                )
+                raw = response["message"]["content"].strip()
+                parsed = json.loads(raw)
+                parsed["source"] = "llm_auto_quantized"
+                return _validate_llm_result(parsed, message)
+            except Exception as inner_exc:
+                log_stderr(f"Quantização automática falhou: {inner_exc}")
+
         log_stderr(f"ollama falhou ({type(exc).__name__}): {exc}")
         return None
 

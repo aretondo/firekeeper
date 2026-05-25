@@ -236,6 +236,12 @@ def _substitute_template_vars(
     result = {}
     for key, val in cli_args.items():
         if isinstance(val, str) and "{" in val:
+            # Special check for batch_id in playlists
+            item_index = cli_args.get("item_index", context.get("item_index", "0"))
+            batch_map = context.get("batch_ids_by_item", {})
+            if "{batch_id}" in val and str(item_index) in batch_map:
+                val = val.replace("{batch_id}", str(batch_map[str(item_index)]))
+            
             try:
                 val = val.format(**context)
             except KeyError:
@@ -703,9 +709,14 @@ def _enrich_meta_context(context: dict[str, Any], tool_name: str, result: dict[s
     """Atualiza o contexto acumulado com outputs relevantes de cada tool."""
     if _is_error(result):
         return
+        
+    context.setdefault("batch_ids_by_item", {})
+    
     if tool_name in {"downloader", "uploader"}:
         if result.get("batch_id"):
             context["batch_id"] = result["batch_id"]
+            if "item_index" in result:
+                context["batch_ids_by_item"][str(result["item_index"])] = result["batch_id"]
         if cfg:
             _persona = context.get("persona", "")
             _downloaded = _resolve_downloaded_file_from_result(result, cfg, _persona)
@@ -849,8 +860,17 @@ def execute_meta_plan(
     # Marca plano como running
     update_plan_state(plan_id, persona, "running")
 
-    # Contexto acumulado: começa com informações do plano
-    context: dict[str, Any] = {"persona": persona, "plan_id": plan_id, "goal": goal}
+    # Contexto acumulado: carrega do disco e faz merge
+    try:
+        from plan_context import load_context, save_context, append_step_log
+        context: dict[str, Any] = {"persona": persona, "plan_id": plan_id, "goal": goal}
+        context.update(load_context(plan_id, persona))
+    except ImportError:
+        # Fallback caso não ache (não deveria acontecer, mas fica seguro)
+        context = {"persona": persona, "plan_id": plan_id, "goal": goal}
+        save_context = lambda p, pr, c: None
+        append_step_log = lambda p, pr, s, t, st, c: None
+
     for src in plan.get("sources_received", []):
         if src.get("source"):
             context.setdefault("source", src["source"])
@@ -1176,6 +1196,9 @@ def execute_meta_plan(
                     all_steps[step_idx]["downloaded_file"] = _dl_file
 
         _enrich_meta_context(context, tool_name, result, cfg)
+
+        save_context(plan_id, persona, context)
+        append_step_log(plan_id, persona, step_idx, tool_name, step_status, context)
 
         # Expõe artefatos por chave `produces` para templates de steps seguintes.
         # Ex.: step `produces=selected_categories` permite usar {selected_categories} depois.

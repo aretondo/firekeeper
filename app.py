@@ -22,6 +22,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import streamlit as st
 
@@ -725,11 +726,13 @@ def run_tool_streaming(
     def _render_live_steps() -> None:
         if step_log_placeholder is None:
             return
-        lines = ["**Steps em execução (tempo real):**"]
+        lines = ["**Rastro de execução (tempo real):**"]
         for s in live_steps[-10:]:
             icon = {"running": "⚙️", "done": "✅", "error": "❌", "skipped": "⏭️"}.get(s.get("status", "running"), "⚙️")
             lines.append(f"- {icon} {s.get('title', '?')}")
-        step_log_placeholder.markdown("\n".join(lines))
+            if s.get("preview"):
+                lines.append(f"  <br><small style='color: gray; margin-left: 20px;'>└ Contexto: {s['preview'][:100]}...</small>")
+        step_log_placeholder.markdown("\n".join(lines), unsafe_allow_html=True)
 
     step_re = _re.compile(r"STEP\s+(\d+):\s+(.*)")
     step_preview_re = _re.compile(r"preview\s*:\s*(.*)$")
@@ -948,8 +951,8 @@ def delete_doc_from_memory(persona: str, doc_id: str, md_file: str) -> dict:
         _ldotenv(ROOT / ".env", override=True)
         chromadb_path = ROOT / _os.getenv("CHROMADB_PATH", "data/index")
         client = chromadb.PersistentClient(path=str(chromadb_path))
-        collection = client.get_collection(name=persona)
-        result = collection.get(where={"doc_id": doc_id}, include=[])
+        collection = client.get_collection(name="firekeeper_knowledge")
+        result = collection.get(where={"$and": [{"doc_id": doc_id}, {"persona": persona}]}, include=[])
         ids = result.get("ids", [])
         if ids:
             collection.delete(ids=ids)
@@ -3104,6 +3107,7 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         st.session_state.pop("exec_plan_selector", None)
         _plan_meta = _new_plan.get("metadata", {}) or {}
         _clarifs = _new_plan.get("clarifications_needed", [])
+        _reasoning = _new_plan.get("reasoning", "").strip()
         _steps_preview = [s.get("title", s.get("tool", "?")) for s in _new_plan.get("steps", [])[:5]]
         _reply = f"🧠 **Plano criado:** `{_new_plan_id}`\n\n"
         if _active_room == "atelie":
@@ -3131,11 +3135,16 @@ if _requires_plan and st.session_state.get("use_planner", True) and not _is_stan
         if _clarifs:
             _reply += "\n\n**Preciso de mais informações antes de começar:**\n"
             _reply += "\n".join(f"- {q}" for q in _clarifs)
+        _meta_dict = {}
+        if _reasoning:
+            _meta_dict["collapsible_markdown"] = _reasoning
+            _meta_dict["collapsible_label"] = "🤔 O que o Firekeeper está pensando..."
+
         # No Atelier, skips verbose plan message — only shows final answer or clarifications
         if _active_room != "atelie":
-            chat_add("assistant", _reply)
+            chat_add("assistant", _reply, meta=_meta_dict if _meta_dict else None)
         elif _clarifs:
-            chat_add("assistant", "❓ **Preciso saber antes de criar o conteúdo:**\n" + "\n".join(f"- {q}" for q in _clarifs))
+            chat_add("assistant", "❓ **Preciso saber antes de criar o conteúdo:**\n" + "\n".join(f"- {q}" for q in _clarifs), meta=_meta_dict if _meta_dict else None)
 
         # Atelier: executa o plano silenciosamente e mostra só a resposta final no chat
         _plan_state = _new_plan.get("state", "")

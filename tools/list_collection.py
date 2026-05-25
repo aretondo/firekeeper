@@ -30,7 +30,7 @@ def main():
         print(json.dumps({"error": f"Failed to open ChromaDB: {exc}"}, ensure_ascii=False))
         raise SystemExit(1)
     try:
-        col = client.get_collection(name=args.collection)
+        col = client.get_collection(name="firekeeper_knowledge")
     except Exception as exc:
         print(json.dumps({"error": f"Collection not found: {exc}"}, ensure_ascii=False))
         raise SystemExit(1)
@@ -38,7 +38,7 @@ def main():
     print(json.dumps({"collection": args.collection, "count": col.count()}, ensure_ascii=False))
 
     try:
-        res = col.get(include=["metadatas"])  # metadatas is a list of dicts
+        res = col.get(where={"persona": args.collection}, include=["metadatas"])  # metadatas is a list of dicts
         metas = res.get("metadatas", [])
         out = []
         for i, meta in enumerate(metas):

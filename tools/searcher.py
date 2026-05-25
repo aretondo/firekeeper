@@ -126,12 +126,12 @@ def get_collection(chromadb_path: Path, collection_name: str):
         emit_error(f"Não foi possível inicializar ChromaDB: {exc}")
 
     try:
-        col = client.get_collection(name=collection_name)
+        col = client.get_or_create_collection(name="firekeeper_knowledge")
     except Exception:
-        emit_error(f"Collection '{collection_name}' não existe.")
+        emit_error(f"Collection unificada 'firekeeper_knowledge' não pôde ser criada/acessada.")
 
     if col.count() == 0:
-        emit_error(f"Collection '{collection_name}' existe mas está vazia. Ingerir documentos primeiro.")
+        log_stderr(f"Atenção: A base de conhecimento está vazia.")
 
     return col
 
@@ -147,13 +147,14 @@ def search(query: str, collection_name: str, top_k: int, cfg: dict[str, Any]) ->
     embedding = embed_query(query, cfg)
     collection = get_collection(cfg["chromadb_path"], collection_name)
 
-    actual_k = min(top_k, collection.count())
-    log_stderr(f"buscando top_k={actual_k} na collection '{collection_name}'")
+    actual_k = min(top_k, max(1, collection.count()))
+    log_stderr(f"buscando top_k={actual_k} para persona '{collection_name}'")
 
     try:
         results = collection.query(
             query_embeddings=[embedding],
             n_results=actual_k,
+            where={"persona": collection_name},
             include=["documents", "metadatas", "distances"],
         )
     except Exception as exc:

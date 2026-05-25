@@ -233,9 +233,9 @@ def get_collection(chromadb_path: Path, collection_name: str):
 
     # Cria a collection se não existir (ex: após reset do índice)
     try:
-        return client.get_or_create_collection(name=collection_name)
+        return client.get_or_create_collection(name="firekeeper_knowledge")
     except Exception as exc:
-        emit_error(f"Não foi possível acessar/criar collection '{collection_name}': {exc}")
+        emit_error(f"Não foi possível acessar/criar collection 'firekeeper_knowledge': {exc}")
 
 
 # ---------------------------------------------------------------------------

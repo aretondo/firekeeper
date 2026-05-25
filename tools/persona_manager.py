@@ -91,7 +91,7 @@ def persona_template(name: str, created: str, description: str = "") -> str:
     )
     return f"""---
 name: {name}
-collection: {name}
+collection: firekeeper_knowledge
 created: {created}
 tags_domain: []
 ---
@@ -139,7 +139,7 @@ def create_persona(root: Path, cfg: AppConfig, name: str, description: str = "")
     persona_file.write_text(persona_template(name=name, created=created, description=description), encoding="utf-8")
 
     try:
-        client.get_or_create_collection(name=name)
+        client.get_or_create_collection(name="firekeeper_knowledge")
     except Exception as exc:
         # Roll back files/directories created for this persona to keep state consistent.
         persona_file.unlink(missing_ok=True)
@@ -152,7 +152,7 @@ def create_persona(root: Path, cfg: AppConfig, name: str, description: str = "")
         {
             "status": "created",
             "persona": name,
-            "collection": name,
+            "collection": "firekeeper_knowledge",
             "paths": {
                 "persona_file": str(persona_file.relative_to(root)),
                 "raw_dir": str(raw_dir.relative_to(root)),
@@ -181,9 +181,10 @@ def list_personas(root: Path, cfg: AppConfig) -> None:
         }
 
         try:
-            col = client.get_collection(name=name)
+            col = client.get_collection(name="firekeeper_knowledge")
             info["collection_exists"] = True
-            info["doc_count"] = int(col.count())
+            result = col.get(where={"persona": name}, include=[])
+            info["doc_count"] = len(result.get("ids", []))
         except Exception:
             info["collection_exists"] = False
             info["doc_count"] = 0
@@ -218,7 +219,11 @@ def delete_persona(root: Path, cfg: AppConfig, name: str, confirm: bool) -> None
     client = get_chroma_client(cfg.chromadb_path)
     collection_deleted = False
     try:
-        client.delete_collection(name=name)
+        col = client.get_collection(name="firekeeper_knowledge")
+        result = col.get(where={"persona": name}, include=[])
+        ids = result.get("ids", [])
+        if ids:
+            col.delete(ids=ids)
         collection_deleted = True
     except Exception:
         collection_deleted = False
@@ -227,7 +232,7 @@ def delete_persona(root: Path, cfg: AppConfig, name: str, confirm: bool) -> None
         {
             "status": "deleted",
             "persona": name,
-            "collection": name,
+            "collection": "firekeeper_knowledge",
             "collection_deleted": collection_deleted,
             "removed_paths": removed_paths,
         }

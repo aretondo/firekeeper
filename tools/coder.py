@@ -56,7 +56,7 @@ TOOL_META = {
 
 MAX_TOKENS_SPEC = 512
 MAX_TOKENS_CODE = 1200
-MAX_RETRIES = 2  # tentativas de regeração após falha de validação
+MAX_RETRIES = 4  # tentativas de regeração após falha de validação
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
 RESERVED = {"batch_manager", "tool_registry", "planner", "executor", "sandbox_manager",
             "meta_planner", "coder", "plan_store", "source_classifier", "intent_parser"}
@@ -158,20 +158,39 @@ def _validate_code(code: str, name: str) -> list[str]:
 
 
 def _smoke_test_code(code: str) -> list[str]:
-    """Tenta compilar o código para detectar erros sem executá-lo."""
+    """Tenta executar o arquivo com --help em subprocess para capturar erros de runtime (imports, syntax, etc)."""
+    import tempfile, subprocess
+    
+    with tempfile.NamedTemporaryFile(suffix=".py", mode="w", encoding="utf-8", delete=False) as f:
+        f.write(code)
+        temp_path = f.name
+        
     try:
-        compile(code, "<sandbox>", "exec")
+        proc = subprocess.run(
+            [sys.executable, temp_path, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        if proc.returncode != 0:
+            return [f"Erro em Runtime/Import (Exit Code {proc.returncode}):\n{proc.stderr.strip()}"]
         return []
-    except SyntaxError as exc:
-        return [f"Erro de compilação: {exc}"]
+    except subprocess.TimeoutExpired:
+        return ["Timeout durante compilação/teste."]
     except Exception as exc:
-        return [f"Erro inesperado na compilação: {exc}"]
+        return [f"Erro inesperado no teste de runtime: {exc}"]
+    finally:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
 
 
 _SPEC_SYSTEM = """\
 Voce e um engenheiro de software especialista em Python.
 Sua tarefa e planejar (APENAS planejar, nao codificar) uma funcao Python simples.
 Retorne um JSON com: spec (dict com: function_signature, algorithm_steps (lista), edge_cases (lista), stdlib_imports (lista)).
+Pense nos edge cases e evite loops infinitos ou bloqueios lógicos.
 Responda APENAS com o JSON, sem markdown extra.
 """
 
@@ -187,10 +206,12 @@ Regras obrigatorias:
 - logs em stderr (print(..., file=sys.stderr))
 - Max 150 linhas
 - Sem subprocess, eval, exec
-- Apenas imports stdlib ou da requirements.txt (requests,dotenv,yaml,PIL,bs4,chromadb)
-- Tratamento de erro com try/except em main()
+- Apenas imports stdlib ou da requirements.txt (requests,dotenv,yaml,PIL,bs4,chromadb) - CUIDADO PARA NÃO USAR LIBS INEXISTENTES COMO OLLAMA.
+- OBRIGATÓRIO retornar sucesso chamando `emit(payload)`
+- Tratamento de erro RIGOROSO com try/except em main() chamando `emit_error(str(exc))`
 - Codigo dentro de if __name__ == "__main__": main()
 
+Se voce falhar nas validacoes acima, o codigo será descartado.
 Retorne APENAS o bloco de codigo Python (sem explicacoes), dentro de ```python ... ```.
 """
 
@@ -255,10 +276,12 @@ def generate_tool(
             log(f"CODER_PHASE:retry:{_attempt}/{MAX_RETRIES}")
             log(f"retry {_attempt}/{MAX_RETRIES}: problemas detectados: {all_problems}")
             code_prompt = (
-                f"O codigo anterior para '{name}' apresentou os seguintes problemas:\n"
+                f"O codigo anterior para '{name}' falhou. Traceback ou problemas encontrados:\n"
                 + "\n".join(f"- {p}" for p in all_problems)
-                + f"\n\nCorreja APENAS os problemas listados. Mantenha a logica original.\n"
-                f"Spec: {json.dumps(spec)}\n\nDiretrizes (extrato):\n{guidelines_hint}"
+                + f"\n\nReflita passo-a-passo sobre por que ocorreu essa falha (ex: lib não instalada, loop infinito, quebra de sintaxe) "
+                f"e depois apresente o codigo corrigido.\n"
+                f"Spec Original: {json.dumps(spec)}\n\nDiretrizes (extrato):\n{guidelines_hint}\n\n"
+                f"IMPORTANTE: Você deve consertar todos os erros e NÃO introduzir novos defeitos. Retorne APENAS a flag python final."
             )
 
         code_raw = _call_llm(code_prompt, _CODE_SYSTEM, cfg, MAX_TOKENS_CODE)
